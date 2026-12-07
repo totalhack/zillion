@@ -1,4 +1,7 @@
+from pathlib import Path
+
 import pytest
+import yaml
 
 from .test_utils import *
 from zillion.core import *
@@ -8,13 +11,43 @@ from zillion.sql_utils import sqla_compile
 
 
 @pytest.fixture
-def mysql_prefix_guard_cases():
-    cases = test_config.get("MySQLPrefixGuardCases")
+def mysql_prefix_guard_config():
+    config_path = Path(__file__).with_name("mysql_prefix_guard_config.local.yml")
+    if not config_path.is_file():
+        pytest.skip(
+            "Configure tests/mysql_prefix_guard_config.local.yml for live-plan tests"
+        )
+    with config_path.open() as config_file:
+        return yaml.safe_load(config_file)["TEST"]
+
+
+@pytest.fixture
+def mysql_prefix_guard_cases(mysql_prefix_guard_config):
+    cases = mysql_prefix_guard_config.get("MySQLPrefixGuardCases")
     if not cases:
         pytest.skip(
-            "Configure TEST.MySQLPrefixGuardCases for read-only live-plan tests"
+            "Configure TEST.MySQLPrefixGuardCases in mysql_prefix_guard_config.local.yml"
         )
     return cases
+
+
+@pytest.fixture
+def mysql_prefix_guard_conn(mysql_prefix_guard_config, mysql_prefix_guard_cases):
+    config = mysql_prefix_guard_config
+    url = sa.engine.url.URL(
+        drivername="mysql+pymysql",
+        username=config["MySQLUser"],
+        password=config.get("MySQLPassword"),
+        host=config["MySQLHost"],
+        port=int(config["MySQLPort"]),
+        database=config["MySQLTestSchema"],
+    )
+    engine = sa.create_engine(url)
+    try:
+        with engine.connect() as conn:
+            yield conn
+    finally:
+        engine.dispose()
 
 
 class RecordingConn:
@@ -231,7 +264,7 @@ def test_mysql_query_prefix_analysis_disabled_skips_explains(mysql_wh, monkeypat
 
 
 def test_mysql_query_prefix_guard_live_plans(
-    sqlalchemy_mysql_conn, mysql_prefix_guard_cases
+    mysql_prefix_guard_conn, mysql_prefix_guard_cases
 ):
     for case in mysql_prefix_guard_cases:
         for sql in (case["prefixed_sql"], case["unprefixed_sql"]):
@@ -240,7 +273,7 @@ def test_mysql_query_prefix_guard_live_plans(
             assert statements[0].get_type() == "SELECT"
         assert "STRAIGHT_JOIN" in case["prefixed_sql"].upper()
         assert "STRAIGHT_JOIN" not in case["unprefixed_sql"].upper()
-        conn = RecordingConn(sqlalchemy_mysql_conn)
+        conn = RecordingConn(mysql_prefix_guard_conn)
         query = report_module.DataSourceQuery.__new__(report_module.DataSourceQuery)
         report_module.ExecutionStateMixin.__init__(query)
         query._state = ExecutionState.READY
@@ -248,7 +281,7 @@ def test_mysql_query_prefix_guard_live_plans(
         query._query_prefix = "STRAIGHT_JOIN"
         query.select = sa.text(case["prefixed_sql"])
         query._select_without_prefix = sa.text(case["unprefixed_sql"])
-        query.get_dialect_name = lambda: sqlalchemy_mysql_conn.dialect.name
+        query.get_dialect_name = lambda: mysql_prefix_guard_conn.dialect.name
         prefixed_select = query.select
         unprefixed_select = query._select_without_prefix
         costs = []

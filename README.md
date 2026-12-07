@@ -289,8 +289,16 @@ lookups remain eligible for the cost comparison. Guard decisions are logged at I
 This conservative heuristic can reject faster plans; it does not measure
 execution time. Unsupported plan shapes still use the cost comparison.
 
-Read-only MySQL guard regressions can be configured through
-`TEST.MySQLPrefixGuardCases`. Each case contains `prefixed_sql`,
+Read-only MySQL guard regressions use the gitignored
+`tests/mysql_prefix_guard_config.local.yml`. Duplicate your development or test
+YAML there, and configure its `TEST.MySQLHost`, `MySQLPort`, `MySQLUser`, optional
+`MySQLPassword`, and `MySQLTestSchema` for an existing reporting database.
+The live-plan fixtures load this file independently of `ZILLION_CONFIG`; leave
+the normal test configuration pointed at the test database. The live test skips
+when the private config or its cases are absent.
+
+Define the cases in that file's `TEST.MySQLPrefixGuardCases`.
+Each case contains `prefixed_sql`,
 `unprefixed_sql`, and an `expected_guard` boolean. Both SQL strings must be
 single SELECT statements. The integration test runs their EXPLAINs, checks
 the guard decision, and does not execute the aggregate or create tables.

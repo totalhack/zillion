@@ -11,3 +11,4 @@ volumes
 .python-version
 GEMINI.md
 test-all.sh
+tests/mysql_prefix_guard_config.local.yml
