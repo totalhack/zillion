@@ -1182,7 +1182,7 @@ class BaseCombinedResult:
             df.drop(columns=only_weighted_metrics, inplace=True)
 
         if rounding and not df.empty:
-            df = df.round(rounding)
+            df = self._apply_rounding(df, rounding)
 
         if order_by and not (df.empty and df.index.empty):
             ob_fields = []
@@ -1201,6 +1201,37 @@ class BaseCombinedResult:
         if pivot and not df.empty:
             df = df.unstack(pivot)
 
+        return df
+
+    @staticmethod
+    def _round_object_value(value, decimals):
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, decimal.Decimal):
+            if value.is_nan() or value.is_infinite():
+                return value
+            rounded = round(float(value), decimals)
+            return 0.0 if rounded == 0 else rounded
+        if isinstance(value, (int, float, np.number)):
+            if pd.isna(value) or not np.isfinite(value):
+                return value
+            rounded = round(float(value), decimals)
+            return 0.0 if rounded == 0 else rounded
+        return value
+
+    def _apply_rounding(self, df, rounding):
+        """Round metric columns, including object-dtype numeric values, and normalize -0.0."""
+        df = df.round(rounding)
+        for col, decimals in rounding.items():
+            if col not in df.columns:
+                continue
+            series = df[col]
+            if pd.api.types.is_float_dtype(series):
+                df[col] = series + 0.0
+            elif series.dtype == object:
+                df[col] = series.map(
+                    lambda v, d=decimals: self._round_object_value(v, d)
+                )
         return df
 
     def _sort(self, series, rollup):
@@ -1745,11 +1776,11 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         only_weighted_metrics = set()
 
         for metric in metrics.values():
+            if metric.technical:
+                technicals[metric.name] = metric.technical
+            if metric.rounding is not None:
+                rounding[metric.name] = metric.rounding
             if metric.name not in added_metrics:
-                if metric.technical:
-                    technicals[metric.name] = metric.technical
-                if metric.rounding is not None:
-                    rounding[metric.name] = metric.rounding
                 columns.append(self.get_metric_clause(metric, formula_dims))
                 added_metrics.add(metric.name)
 
