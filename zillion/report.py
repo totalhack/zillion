@@ -11,7 +11,6 @@ import time
 import uuid
 
 import numpy as np
-from pymysql.converters import escape_string
 import pandas as pd
 import sqlalchemy as sa
 import sqlparse
@@ -43,6 +42,99 @@ PANDAS_ROLLUP_AGGR_TRANSLATION = {
     AggregationTypes.COUNT: "sum",
     AggregationTypes.COUNT_DISTINCT: "sum",
 }
+
+
+def _debug_enabled():
+    return default_logger.isEnabledFor(logging.DEBUG)
+
+
+def _quote_sqlite_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _normalize_row_key_value(value):
+    if value is None:
+        return "N"
+    if isinstance(value, bool):
+        text = "1" if value else "0"
+        return f"V{len(text)}:{text}"
+    if isinstance(value, decimal.Decimal):
+        if value.is_finite() and value == int(value):
+            value = int(value)
+        else:
+            value = float(value)
+    elif isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value)
+    return f"V{len(text)}:{text}"
+
+
+def _extract_top_level_and_conjuncts(tokens):
+    """Split a flat token stream into top-level AND conjuncts, preserving
+    BETWEEN ... AND ... as a single conjunct and unwrapping outer parentheses."""
+    if not tokens:
+        return []
+
+    # Unwrap balanced outer parentheses around the entire token slice.
+    while (
+        len(tokens) >= 2
+        and tokens[0][1] == "("
+        and tokens[-1][1] == ")"
+    ):
+        depth = 0
+        wraps_all = True
+        for i, (_, val) in enumerate(tokens):
+            if val == "(":
+                depth += 1
+            elif val == ")":
+                depth -= 1
+                if depth == 0 and i < len(tokens) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            tokens = tokens[1:-1]
+        else:
+            break
+
+    conjuncts = []
+    current = []
+    depth = 0
+    in_between = False
+    for tok in tokens:
+        token_type, value = tok
+        if value == "(":
+            depth += 1
+            current.append(tok)
+        elif value == ")":
+            depth = max(0, depth - 1)
+            current.append(tok)
+        elif depth == 0 and token_type in sqlparse.tokens.Keyword:
+            upper = value.upper()
+            if upper == "BETWEEN":
+                in_between = True
+                current.append(tok)
+            elif upper == "AND":
+                if in_between:
+                    in_between = False
+                    current.append(tok)
+                else:
+                    if current:
+                        conjuncts.append(current)
+                        current = []
+            else:
+                current.append(tok)
+        else:
+            current.append(tok)
+    if current:
+        conjuncts.append(current)
+
+    if len(conjuncts) == 1:
+        return conjuncts
+
+    expanded = []
+    for conjunct in conjuncts:
+        expanded.extend(_extract_top_level_and_conjuncts(conjunct))
+    return expanded
 
 
 class ExecutionStateMixin:
@@ -284,8 +376,17 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
         self._set_state(ExecutionState.QUERYING, assert_ready=True)
 
         try:
-            raiseif(self._conn, "Called execute with active query connection")
-            self._conn = self.get_conn()
+            with self._get_lock():
+                raiseif(self._conn, "Called execute with active query connection")
+            conn = self.get_conn()
+            with self._get_lock():
+                if self._killed:
+                    try:
+                        conn.close()
+                    except Exception as e:
+                        warn("Exception on connection close: %s" % str(e))
+                    raise ExecutionKilledException
+                self._conn = conn
 
             if label:
                 self.select = self.select.comment(label)
@@ -309,7 +410,8 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
                 try:
                     self._analyze_query_prefix()
                     self._raise_if_killed()
-                    dbg("\n" + self._format_query())
+                    if _debug_enabled():
+                        dbg("\n" + self._format_query())
                     result = self._conn.execute(self.select)
                     data = result.fetchall()
                 except Exception as e:
@@ -317,7 +419,10 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
                         raise
 
                     diff = time.time() - start
-                    self._conn.invalidate()
+                    with self._get_lock():
+                        active_conn = self._conn
+                    if active_conn is not None:
+                        active_conn.invalidate()
                     raise DataSourceQueryTimeoutException(
                         "query timed out after %.3fs" % diff
                     )
@@ -325,11 +430,14 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
                     if t:
                         t.cancel()
             finally:
-                try:
-                    self._conn.close()
-                except Exception as e:
-                    warn("Exception on connection close: %s" % str(e))
-                self._conn = None
+                with self._get_lock():
+                    active_conn = self._conn
+                    self._conn = None
+                if active_conn is not None:
+                    try:
+                        active_conn.close()
+                    except Exception as e:
+                        warn("Exception on connection close: %s" % str(e))
 
             diff = time.time() - start
             dbg("Got %d rows in %.3fs" % (len(data), diff))
@@ -364,13 +472,23 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
                 return
 
             self._set_state(ExecutionState.KILLED)
+            conn = self._conn
 
-        # I don't see how this could happen, but get loud if it does...
-        raiseifnot(self._conn, "Attempting to kill with no active query connection")
-        raw_conn = self._conn.connection
+        if conn is None:
+            dbg("kill called before connection became active; state marked killed")
+            return
+
+        try:
+            raw_conn = conn.connection
+        except Exception:
+            dbg("kill connection already closed/invalidated")
+            return
+
+        if raw_conn is None:
+            return
 
         dialect = self.get_dialect_name()
-        dbg("Attempting kill on %s conn: %s" % (dialect, self._conn))
+        dbg("Attempting kill on %s conn: %s" % (dialect, conn))
 
         if dialect == "mysql" and callable(getattr(raw_conn, "thread_id", None)):
             kill_conn = self.get_conn()
@@ -466,36 +584,64 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
         if table.get("access_type") != "range":
             return False
         key_parts = set(table.get("used_key_parts", []))
-        condition = " ".join(
-            table.get(name, "") for name in ("index_condition", "attached_condition")
-        )
-        bounds = {}
-        column = None
-        comparison = None
-        for token_type, value in sqlparse.lexer.tokenize(condition):
-            if token_type in sqlparse.tokens.Keyword:
-                if value.upper() in ("OR", "NOT", "XOR"):
-                    return False
-                if value.upper() == "AND":
-                    column = comparison = None
-            elif token_type in sqlparse.tokens.Name:
-                identifier = value.strip('`"')
-                if identifier in key_parts:
-                    column = identifier
-                    comparison = None
-            elif token_type in sqlparse.tokens.Operator.Comparison:
-                if column is not None and comparison is None:
-                    comparison = value
-            elif token_type in sqlparse.tokens.Literal.String.Single:
-                if column is None or comparison not in (">", ">=", "<", "<="):
+        if not key_parts:
+            return False
+
+        for name in ("index_condition", "attached_condition"):
+            condition = table.get(name, "")
+            if not condition:
+                continue
+            tokens = [
+                (token_type, value)
+                for token_type, value in sqlparse.lexer.tokenize(condition)
+                if token_type not in sqlparse.tokens.Whitespace
+                and token_type not in sqlparse.tokens.Comment
+            ]
+            for conjunct in _extract_top_level_and_conjuncts(tokens):
+                # Reject any conjunct that contains OR / NOT / XOR so negated
+                # or disjunctive date bounds are never trusted, while allowing
+                # unrelated OR / NOT predicates in sibling AND conjuncts.
+                if any(
+                    ttype in sqlparse.tokens.Keyword
+                    and val.upper() in ("OR", "NOT", "XOR")
+                    for ttype, val in conjunct
+                ):
                     continue
-                try:
-                    datetime.fromisoformat(value[1:-1])
-                except ValueError:
-                    continue
-                bounds.setdefault(column, set()).add(comparison[0])
-                column = comparison = None
-        return any(">" in operators for operators in bounds.values())
+
+                column = None
+                comparison = None
+                for token_type, value in conjunct:
+                    if token_type in sqlparse.tokens.Name:
+                        identifier = value.strip('`"')
+                        if identifier in key_parts:
+                            column = identifier
+                            comparison = None
+                    elif token_type in sqlparse.tokens.Operator.Comparison:
+                        if column is not None and comparison is None:
+                            comparison = value
+                    elif token_type in sqlparse.tokens.Keyword:
+                        upper = value.upper()
+                        if upper == "BETWEEN" and column is not None and comparison is None:
+                            comparison = "BETWEEN"
+                        elif upper == "AND":
+                            column = comparison = None
+                    elif token_type in sqlparse.tokens.Literal.String.Single:
+                        if column is None or comparison not in (
+                            ">",
+                            ">=",
+                            "<",
+                            "<=",
+                            "BETWEEN",
+                        ):
+                            continue
+                        try:
+                            datetime.fromisoformat(value[1:-1])
+                        except ValueError:
+                            continue
+                        if comparison in (">", ">=", "BETWEEN"):
+                            return True
+                        column = comparison = None
+        return False
 
     def _should_keep_range_prefix(self, prefixed_plan, unprefixed_plan):
         """Protect date-first range access from downstream lookups after fan-out."""
@@ -759,6 +905,11 @@ class DataSourceQuery(ExecutionStateMixin, PrintMixin):
         provided for this field. A single criteria may expand into multiple criteria."""
         final_criteria = []
         for new_op, new_values in conversion:
+            if new_op in ("or", "not"):
+                sub_criteria = self._convert_criteria(field, new_values, value)
+                final_criteria.append((field.name, new_op, sub_criteria))
+                continue
+
             if not isinstance(new_values, (list, tuple)):
                 new_values = [new_values]
 
@@ -979,153 +1130,31 @@ class BaseCombinedResult:
         raise NotImplementedError
 
     def _get_row_hash(self, row):
-        """Get a hash representing a primary key for the row. The default
-        implementation simply uses the builtin `hash` function which will only
-        provide consistent results in the same python process. This will also
-        impact performance for very large results. Each non-null item within the
-        primary dimensions is converted to its string representation before hashing.
+        """Get a canonical, collision-free primary key string for the row.
+
+        Numeric equivalents across datasources (e.g. `1`, `1.0`,
+        `Decimal('1.00')`) are normalized to the same canonical key while
+        preserving type/null distinctions (e.g. `None` vs `'None'`) and
+        avoiding delimiter or hash collisions.
 
         **Parameters:**
 
-        * **row** - (*iterable*) An iterable of query result rows. It is assumed
-        the primary datasource dimensions are the first columns in each row, and
-        that the column order is consistent between rows.
+        * **row** - (*iterable*) A query result row. It is assumed the primary
+        datasource dimensions are the first columns in each row, and that the
+        column order is consistent between rows.
 
         **Returns:**
 
-        (*int*) - A hash value representing a key for this row.
+        (*str*) - A canonical key representing this row.
 
         """
-        return hash(
-            tuple(
-                str(x) if x is not None else x
-                for x in row[: len(self.primary_ds_dimensions)]
-            )
+        return "".join(
+            _normalize_row_key_value(x) for x in row[: len(self.primary_ds_dimensions)]
         )
 
-    def _get_fields(self):
-        """Returns a 2-item tuple of dimension and metric dicts"""
-        dimensions = OrderedDict()
-        metrics = OrderedDict()
-
-        for qr in self.ds_query_results:
-            for dim_name, dim in qr.query.dimensions.items():
-                if dim_name in dimensions:
-                    continue
-                dimensions[dim_name] = dim
-
-            for metric_name, metric in qr.query.metrics.items():
-                if metric_name in metrics:
-                    continue
-                metrics[metric_name] = metric
-
-        return dimensions, metrics
-
-    def _get_field_names(self):
-        """Get a list of field names in this combined result"""
-        dims, metrics = self._get_fields()
-        return list(dims.keys()) + list(metrics.keys())
-
-
-class SQLiteMemoryCombinedResult(BaseCombinedResult):
-    """Combine query results in an in-memory SQLite database"""
-
-    def get_conn(self):
-        """Get a SQLite memory database connection"""
-        return connect(":memory:")
-
-    def get_cursor(self, conn):
-        """Get a SQLite cursor from the connection"""
-        conn.row_factory = Row
-        return conn.cursor()
-
-    def create_table(self):
-        """Create a table in the SQLite database to store the combined result"""
-        create_sql = "CREATE TEMP TABLE %s (" % self.table_name
-        column_clauses = ["row_hash BIGINT NOT NULL PRIMARY KEY"]
-
-        for field_name, field in self.ds_dimensions.items():
-            type_str = str(to_sqlite_type(field.sa_type))
-            clause = "%s %s DEFAULT NULL" % (field_name, type_str)
-            column_clauses.append(clause)
-
-        for field_name, field in self.ds_metrics.items():
-            type_str = str(to_sqlite_type(field.sa_type))
-            clause = "%s %s DEFAULT NULL" % (field_name, type_str)
-            column_clauses.append(clause)
-
-        create_sql += ", ".join(column_clauses)
-        create_sql += ") WITHOUT ROWID"
-        create_sql = escape_string(create_sql)
-        dbg(create_sql)
-
-        self.cursor.execute(create_sql)
-        if self.primary_ds_dimensions:
-            index_sql = "CREATE INDEX idx_dims ON %s (%s)" % (
-                self.table_name,
-                ", ".join(self.primary_ds_dimensions),
-            )
-            index_sql = escape_string(index_sql)
-            dbgsql(index_sql)
-            self.cursor.execute(index_sql)
-        self.conn.commit()
-
-    def load_table(self):
-        """Load the combined result table"""
-        for qr in self.ds_query_results:
-            for rows in chunks(qr.data, zillion_config["LOAD_TABLE_CHUNK_SIZE"]):
-                insert_sql, values = self._get_bulk_insert_sql(rows)
-                self.cursor.executemany(insert_sql, values)
-            self.conn.commit()
-
-    def ifnull_clause(self, column_clause, ifnull_value):
-        """Produce an ifnull clause specific to this database dialect"""
-        return f"IFNULL({column_clause}, {ifnull_value})"
-
-    def get_metric_clause(self, metric, has_formula_dims):
-        """Get a select clause for a metric including aggregation"""
-        aggr = metric.aggregation.lower()
-
-        clause = metric.get_final_select_clause(
-            self.warehouse,
-            adhoc_fms=self.adhoc_datasources,
-            ifnull_clause=self.ifnull_clause,
-        )
-
-        if aggr == AggregationTypes.SUM:
-            return f"SUM(%s) as %s" % (clause, metric.name)
-        if aggr == AggregationTypes.MEAN:
-            if metric.weighting_metric:
-                w_metrics = self.warehouse.get_metric(metric.weighting_metric)
-                w_clause = w_metrics.get_final_select_clause(
-                    self.warehouse,
-                    adhoc_fms=self.adhoc_datasources,
-                    ifnull_clause=self.ifnull_clause,
-                )
-                # All the 1.0 stuff is to work around sqlite default casting
-                return f"1.0 * SUM((1.0*%s) * (%s))/SUM(%s) as %s" % (
-                    clause,
-                    w_clause,
-                    w_clause,
-                    metric.name,
-                )
-            else:
-                return f"AVG(1.0 * %s) as %s" % (clause, metric.name)
-        if aggr == AggregationTypes.MIN:
-            return f"MIN(%s) as %s" % (clause, metric.name)
-        if aggr == AggregationTypes.MAX:
-            return f"MAX(%s) as %s" % (clause, metric.name)
-        if aggr in (AggregationTypes.COUNT, AggregationTypes.COUNT_DISTINCT):
-            if has_formula_dims and aggr == AggregationTypes.COUNT_DISTINCT:
-                self.add_warning(
-                    f"COUNT DISTINCT metric {metric.name} may not aggregate correctly due to formula dimensions"
-                )
-            return f"SUM(%s) as %s" % (clause, metric.name)
-
-        raise AssertionError(f"Can not translate aggregation type: {aggr}")
-
-    def get_final_result(
+    def _postprocess_final_df(
         self,
+        df,
         metrics,
         dimensions,
         row_filters,
@@ -1134,98 +1163,12 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         order_by,
         limit,
         limit_first,
+        technicals,
+        rounding,
+        only_weighted_metrics=None,
     ):
-        """Get the final reseult from the combined result table
-
-        **Parameters:**
-
-        * **metrics** - (*OrderedDict*) An OrderedDict mapping metric names to
-        Metric objects
-        * **dimensions** - (*OrderedDict*) An OrderedDict mapping dimension
-        names to Dimension objects
-        * **row_filters** - (*list*) A list of criteria to filter which rows get
-        returned
-        * **rollup** - (*str or int*) Controls how metrics are rolled up /
-        aggregated by dimension. See the Report docs for more details.
-        * **pivot** - (*list*) A list of dimensions to pivot to columns
-        * **order_by** - (*list*) A list of (field, asc/desc) tuples that
-        control the ordering of the returned result
-        * **limit** - (*int*) A limit on the number of rows returned
-        * **limit_first** - (*bool, optional*) Whether to apply limits before
-        rollups/ordering
-
-        **Returns:**
-
-        (*DataFrame*) - A DataFrame with the final report result
-
-        **Notes:**
-
-        The default ordering of operations is meant to roughly parallel that of
-        MySQL's rollup, having, order by and limit behavior. The operations
-        are applied in the following order: technicals, rollups, rounding,
-        order_by, row_filters, limit, pivot. If you set `limit_first=True`
-        the the row_filter and limit operations are moved ahead of the rollups:
-        technicals, row_filters, limit, rollups, rounding, order_by, pivot.
-
-        """
-        start = time.time()
-        columns = []
-        dimension_aliases = []
-        custom_sorts = []
-        formula_dims = []
-        default_order_by = []
-
-        for dim in dimensions.values():
-            if isinstance(dim, FormulaDimension):
-                formula_dims.append(dim)
-            columns.append(
-                "%s as %s"
-                % (
-                    dim.get_final_select_clause(
-                        self.warehouse, adhoc_fms=self.adhoc_datasources
-                    ),
-                    dim.name,
-                )
-            )
-            dimension_aliases.append(dim.name)
-            if getattr(dim, "sorter", None):
-                custom_sorts.append((dim.name, OrderByTypes.ASC))
-            default_order_by.append((dim.name, OrderByTypes.ASC))
-
-        if custom_sorts and not order_by:
-            # We still need to do ordering even if no order_by was specified
-            # if some of the dimensions use custom sorting.
-            order_by = default_order_by
-
-        technicals = {}
-        rounding = {}
-        added_metrics = set()
-        only_weighted_metrics = set()
-
-        for metric in metrics.values():
-            if metric.name not in added_metrics:
-                if metric.technical:
-                    technicals[metric.name] = metric.technical
-                if metric.rounding is not None:
-                    rounding[metric.name] = metric.rounding
-                columns.append(self.get_metric_clause(metric, formula_dims))
-                added_metrics.add(metric.name)
-
-            if metric.weighting_metric:
-                weighting_metric = self.warehouse.get_metric(metric.weighting_metric)
-                wm_name = weighting_metric.name
-                if wm_name not in added_metrics:
-                    columns.append(
-                        self.get_metric_clause(weighting_metric, formula_dims)
-                    )
-                    added_metrics.add(wm_name)
-                    if wm_name not in metrics:
-                        only_weighted_metrics.add(wm_name)
-
-        sql = self._get_final_select_sql(columns, dimension_aliases, formula_dims)
-
-        df = pd.read_sql(sql, self.conn, index_col=dimension_aliases or None)
-
+        """Apply technicals, rollups, rounding, sorting, row filters, limits,
+        and pivoting to the combined DataFrame."""
         if technicals and not df.empty:
             df = self._apply_technicals(df, technicals, rounding)
 
@@ -1258,20 +1201,13 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         if pivot and not df.empty:
             df = df.unstack(pivot)
 
-        dbg(df)
-        dbg("Final result took %.3fs" % (time.time() - start))
         return df
-
-    def clean_up(self):
-        """Clean up the SQLite combined result table"""
-        drop_sql = "DROP TABLE IF EXISTS %s " % self.table_name
-        self.cursor.execute(drop_sql)
-        self.conn.commit()
-        self.conn.close()
 
     def _sort(self, series, rollup):
         """Apply custom sort logic to a pandas Series if possible"""
-        field = self.warehouse.get_field(series.name)
+        field = self.warehouse.get_field(
+            series.name, adhoc_fms=self.adhoc_datasources
+        )
         if not getattr(field, "sorter", None):
             # Try to sort null values to the start
             series = series.fillna(float("-inf"))
@@ -1284,131 +1220,29 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         return field.sort(self.warehouse.id, series)
 
     def _wavg(self, d, w, raise_on_zero_div_error=False):
-        try:
-            return (d * w).sum() / w.sum()
-        except ZeroDivisionError as e:
+        valid = d.notna() & w.notna()
+        w_sum = w[valid].sum()
+        if w_sum == 0 or pd.isna(w_sum):
             if raise_on_zero_div_error:
-                raise
+                raise ZeroDivisionError(
+                    f"Zero total weight during wavg for field '{d.name}'"
+                )
             self.add_warning(
                 f"ZeroDivisionError during wavg for field '{d.name}', using simple mean instead"
             )
             return d.mean()  # Return mean if there are no weights
-
-    def _select_all(self):
-        """Helper to get all rows from the combined result table"""
-        qr = self.cursor.execute("SELECT * FROM %s" % self.table_name)
-        return [OrderedDict(row) for row in qr.fetchall()]
-
-    def _get_final_select_sql(self, columns, dimension_aliases, formula_dims):
-        """Create the final select SQL statement
-
-        **Parameters:**
-
-        * **columns** - (*list*) A list of column clauses
-        * **dimension_aliases** - (*list*) A list of dimension column names
-
-        **Returns:**
-
-        (*str*) - A SQL statement
-
-        """
-        columns_clause = ", ".join(columns)
-        order_clause = "1"
-        group_by_clause = "row_hash"
-
-        if dimension_aliases:
-            has_extra_dims = len(self.ds_dimensions) != len(dimension_aliases)
-            order_clause = ", ".join(["%s ASC" % d for d in dimension_aliases])
-            if formula_dims or has_extra_dims:
-                # Formula dims can change the grouping at the combined query
-                # level so we need to explicitly group by requested dimensions
-                # instead of the row hash which could be more granular.
-                group_by_clause = ", ".join(dimension_aliases)
-
-        sql = "SELECT %s FROM %s GROUP BY %s ORDER BY %s" % (
-            columns_clause,
-            self.table_name,
-            group_by_clause,
-            order_clause,
-        )
-        dbg("\n" + sqlformat(sql))
-        return sql
-
-    def _get_bulk_insert_sql(self, rows):
-        """Get a bulk SQL statement to insert the rows into the combined result
-        table. This will will also create the hash primary key column for each
-        row.
-
-        **Parameters:**
-
-        * **rows** - (*iterable*) An iterable of result rows
-
-        **Returns:**
-
-        (*str, list*) - A 2-item tuple containg the bulk SQL query the the
-        values for parameter replacement
-
-        """
-        columns = list(rows[0].keys())
-        placeholder = "(%s)" % (", ".join(["?"] * (1 + len(columns))))
-        columns_clause = "row_hash, " + ", ".join(columns)
-
-        sql = "INSERT INTO %s (%s) VALUES %s" % (
-            self.table_name,
-            columns_clause,
-            placeholder,
-        )
-
-        update_clauses = []
-        for k in columns:
-            if k in self.primary_ds_dimensions:
-                continue
-            update_clauses.append("%s=excluded.%s" % (k, k))
-
-        if update_clauses:
-            update_clause = " ON CONFLICT(row_hash) DO UPDATE SET " + ", ".join(
-                update_clauses
-            )
-            sql = sql + update_clause
-
-        values = []
-        for row in rows:
-            row_values = [self._get_row_hash(row)]
-            for value in row.values():
-                # Note: sqlite cant handle Decimal values. Alternative approach:
-                # https://stackoverflow.com/questions/6319409/how-to-convert-python-decimal-to-sqlite-numeric
-                if isinstance(value, decimal.Decimal):
-                    value = float(value)
-                row_values.append(value)
-            values.append(row_values)
-
-        return escape_string(sql), values
+        return (d[valid] * w[valid]).sum() / w_sum
 
     def _apply_row_filters(self, df, row_filters, metrics, dimensions):
-        """Apply row level filters to the final result DataFrame. This uses
-        pandas' `DataFrame.query` method.
-
-        **Parameters:**
-
-        * **df** - (*DataFrame*) The DataFrame to apply filters to
-        * **row_filters** - (*list*) A list of row filter criteria. See the
-        Report docs for more details.
-        * **metrics** - (*OrderedDict*) A ordered mapping of metric names to
-        objects
-        * **dimensions** - (*OrderedDict*) A ordered mapping of dimension names
-        to objects
-
-        **Returns:**
-
-        (*DataFrame*) - The filtered DataFrame
-
-        """
+        """Apply row level filters to the final result DataFrame using
+        parameterized pandas `DataFrame.query` expressions."""
         filter_parts = []
+        local_dict = {}
         fields = {}
         fields.update(metrics)
         fields.update(dimensions)
 
-        for row_filter in row_filters:
+        for idx, row_filter in enumerate(row_filters):
             field, op, value = row_filter
             if field not in fields:
                 self.add_warning(
@@ -1433,50 +1267,31 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
             if not isinstance(value, py_type):
                 try:
                     value = py_type(value)
-                except Exception as e:
+                except Exception:
                     raise ZillionException(
                         "Row filter for field '%s' has invalid value type %s and could not be converted to %s"
                         % (field, type(value), py_type)
                     )
 
-            if isinstance(value, str):
-                value = "'%s'" % value
+            if isinstance(value, decimal.Decimal):
+                value = float(value)
 
-            filter_parts.append("(%s %s %s)" % (field, op, value))
+            var_name = f"_zillion_rf_{idx}"
+            local_dict[var_name] = value
+            filter_parts.append(f"(`{field}` {op} @{var_name})")
 
         if not filter_parts:
             return df
 
-        result = df.query(" and ".join(filter_parts))
+        result = df.query(" and ".join(filter_parts), local_dict=local_dict)
         # https://stackoverflow.com/questions/28772494/how-do-you-update-the-levels-of-a-pandas-multiindex-after-slicing-its-dataframe
         if dimensions and len(dimensions) > 1:
             result.index = result.index.remove_unused_levels()
         return result
 
     def _get_multi_rollup_df(self, df, rollup, dimensions, aggrs, wavgs):
-        """Calculate and insert multi level rollup rows to a DataFrame. Note
-        that this process will likely become a noticeable factor in performance
-        as the size of the DataFrame and depth of rollups grow.
-
-        **Parameters:**
-
-        * **df** - (*DataFrame*) The DataFrame to add a multi-level rollup to
-        * **rollup** - (*int or str*) Controls how metrics are rolled up /
-        aggregated by dimension. See the Report docs for more details.
-        * **dimensions** - (*OrderedDict*) An ordered mapping of dimension names
-        to objects
-        * **aggrs** - (*dict*) A mapping of aggregations to apply per DataFrame
-        column. This will get passed to the pandas `agg` method of each group.
-        * **wavgs** - (*list*) A list of metric name, weighting metric tuples to
-        denote which columns require a weighted average
-
-        **Returns:**
-
-        (*DataFrame*) - The DataFrame with rollup rows added in. The rollup
-        rows are marked in the DataFrame index with a special index label so
-        they can easily be found/filtered later.
-
-        """
+        """Calculate and insert multi level rollup rows to a DataFrame using
+        vectorized groupby aggregations (including vectorized weighted averages)."""
         level_aggrs = [df]
         dim_names = list(dimensions.keys())
 
@@ -1488,18 +1303,53 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         else:
             df.index = df.index.fillna(NAN_DIMENSION_VALUE_LABEL)
 
-        for metric_name, weighting_metric in wavgs:
-            aggrs[metric_name] = lambda x, wm=weighting_metric: self._wavg(
-                x, df.loc[x.index, wm]
-            )
+        work_aggrs = dict(aggrs)
+        wavg_helper_cols = []
+        if wavgs:
+            work_df = df.copy(deep=False)
+            for idx, (metric_name, weighting_metric) in enumerate(wavgs):
+                num_col = f"__zillion_wavg_num_{idx}"
+                den_col = f"__zillion_wavg_den_{idx}"
+                valid = df[metric_name].notna() & df[weighting_metric].notna()
+                work_df[num_col] = df[metric_name].where(valid) * df[
+                    weighting_metric
+                ].where(valid)
+                work_df[den_col] = df[weighting_metric].where(valid)
+                # Keep simple mean on metric_name as C-speed fallback for zero-weight groups
+                work_aggrs[metric_name] = "mean"
+                work_aggrs[num_col] = "sum"
+                work_aggrs[den_col] = "sum"
+                wavg_helper_cols.append((metric_name, num_col, den_col))
+        else:
+            work_df = df
+
+        drop_helper_cols = [
+            col for _, num_col, den_col in wavg_helper_cols for col in (num_col, den_col)
+        ]
 
         for level in range(rollup):
             if (level + 1) == len(dimensions):
                 # Unnecessary to rollup at the most granular level
                 break
 
-            grouped = df.groupby(level=list(range(0, level + 1)))
-            level_aggr = grouped.agg(aggrs, skipna=True)
+            grouped = work_df.groupby(level=list(range(0, level + 1)))
+            level_aggr = grouped.agg(work_aggrs, skipna=True)
+
+            for metric_name, num_col, den_col in wavg_helper_cols:
+                den = level_aggr[den_col]
+                zero_mask = (den == 0) | den.isna()
+                if zero_mask.any():
+                    for _ in range(int(zero_mask.sum())):
+                        self.add_warning(
+                            f"ZeroDivisionError during wavg for field '{metric_name}', using simple mean instead"
+                        )
+                weighted = level_aggr[num_col] / den.where(~zero_mask)
+                level_aggr[metric_name] = weighted.where(
+                    ~zero_mask, level_aggr[metric_name]
+                )
+
+            if drop_helper_cols:
+                level_aggr.drop(columns=drop_helper_cols, inplace=True)
 
             # for the remaining levels, set index cols to ROLLUP_INDEX_LABEL
             if level != (len(dimensions) - 1):
@@ -1520,23 +1370,7 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
 
     def _apply_rollup(self, df, rollup, metrics, dimensions):
         """Apply a rollup to a result DataFrame. This is only allowed if
-        dimensions are present in the report.
-
-        **Parameters:**
-
-        * **df** - (*DataFrame*) The dataframe to apply the rollup to
-        * **rollup** - (*str or int*) Controls how metrics are rolled up /
-        aggregated by dimension. See the Report docs for more details.
-        * **metrics** - (*OrderedDict*) An OrderedDict mapping metric names to
-        Metric objects
-        * **dimensions** - (*OrderedDict*) An OrderedDict mapping dimension
-        names to Dimension objects
-
-        **Returns:**
-
-        (*DataFrame*) - A DataFrame with the rollup rows added
-
-        """
+        dimensions are present in the report."""
         raiseifnot(dimensions, "Can not rollup without dimensions")
         aggrs = {}
         wavgs = []
@@ -1559,11 +1393,6 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
             if df[metric_name].isna().any() and isinstance(
                 metrics[metric_name], FormulaField
             ):
-                # Weighted avg results can be thrown off if the target field has NaNs but
-                # is a formula field that might have non-NaN values in the same row for its
-                # component formula fields. Down the road it might be better to put all
-                # non-formula rollup values back into the DB and apply formulas on the rollup
-                # values to compute the rollup values of formula fields.
                 self.add_warning(
                     f"NULL vals found during wavg for formula field '{metric_name}', ignoring NULL rows"
                 )
@@ -1590,46 +1419,13 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
         return df
 
     def _apply_technicals(self, df, technicals, rounding):
-        """Apply technical computations on the DataFrame
-
-        **Parameters:**
-
-        * **df** - (*DataFrame*) The DataFrame to apply the technicals to
-        * **technicals** - (*dict*) A mapping of metric names to Technical
-        definitions
-        * **rounding** - (*int*) The number of decimal places to round to
-
-        **Returns:**
-
-        (*DataFrame*) - A DataFrame that has the target metrics replaced with
-        their technical computed values. Additional columns related to the
-        technicals may be added in some cases as well, such as in those that
-        show lower and upper bounds.
-
-        """
+        """Apply technical computations on the DataFrame"""
         for metric, tech in technicals.items():
             tech.apply(df, metric, rounding=rounding)
         return df
 
     def _apply_limits(self, df, row_filters, limit, metrics, dimensions):
-        """Apply row filters and limits to the DataFrame
-
-        **Parameters:**
-
-        * **df** - (*DataFrame*) The DataFrame to apply filters/limits to
-        * **row_filters** - (*list*) A list of criteria to filter which rows get
-        returned
-        * **limit** - (*int*) A limit on the number of rows returned
-        * **metrics** - (*OrderedDict*) An OrderedDict mapping metric names to
-        Metric objects
-        * **dimensions** - (*OrderedDict*) An OrderedDict mapping dimension
-        names to Dimension objects
-
-        **Returns:**
-
-        (*DataFrame*) - A DataFrame that has the filters/limits applied
-
-        """
+        """Apply row filters and limits to the DataFrame"""
         if row_filters and not df.empty:
             df = self._apply_row_filters(df, row_filters, metrics, dimensions)
 
@@ -1637,6 +1433,442 @@ class SQLiteMemoryCombinedResult(BaseCombinedResult):
             df = df.iloc[:limit]
 
         return df
+
+    def _get_fields(self):
+        """Returns a 2-item tuple of dimension and metric dicts"""
+        dimensions = OrderedDict()
+        metrics = OrderedDict()
+
+        for qr in self.ds_query_results:
+            for dim_name, dim in qr.query.dimensions.items():
+                if dim_name in dimensions:
+                    continue
+                dimensions[dim_name] = dim
+
+            for metric_name, metric in qr.query.metrics.items():
+                if metric_name in metrics:
+                    continue
+                metrics[metric_name] = metric
+
+        return dimensions, metrics
+
+    def _get_field_names(self):
+        """Get a list of field names in this combined result"""
+        dims, metrics = self._get_fields()
+        return list(dims.keys()) + list(metrics.keys())
+
+
+class DirectCombinedResult(BaseCombinedResult):
+    """Fast-path combined result that constructs the DataFrame directly from a
+    single DataSourceQueryResult without an intermediate SQLite round-trip."""
+
+    def get_conn(self):
+        return None
+
+    def get_cursor(self, conn):
+        return None
+
+    def create_table(self):
+        pass
+
+    def load_table(self):
+        pass
+
+    def clean_up(self):
+        pass
+
+    def _normalize_cell_value(self, value):
+        if isinstance(value, decimal.Decimal):
+            return float(value)
+        if isinstance(value, datetime):
+            return value.isoformat(" ")
+        if hasattr(value, "isoformat") and not isinstance(value, str):
+            return value.isoformat()
+        return value
+
+    def get_final_result(
+        self,
+        metrics,
+        dimensions,
+        row_filters,
+        rollup,
+        pivot,
+        order_by,
+        limit,
+        limit_first,
+    ):
+        start = time.time()
+        dimension_aliases = list(dimensions.keys())
+        metric_names = list(metrics.keys())
+        custom_sorts = [
+            (dim.name, OrderByTypes.ASC)
+            for dim in dimensions.values()
+            if getattr(dim, "sorter", None)
+        ]
+        default_order_by = [(d, OrderByTypes.ASC) for d in dimension_aliases]
+        if custom_sorts and not order_by:
+            order_by = default_order_by
+
+        technicals = {
+            m.name: m.technical for m in metrics.values() if m.technical
+        }
+        rounding = {
+            m.name: m.rounding for m in metrics.values() if m.rounding is not None
+        }
+
+        qr = self.ds_query_results[0]
+        if not qr.data:
+            if len(dimension_aliases) > 1:
+                index = pd.MultiIndex.from_arrays(
+                    [[] for _ in dimension_aliases], names=dimension_aliases
+                )
+            elif len(dimension_aliases) == 1:
+                index = pd.Index([], name=dimension_aliases[0])
+            else:
+                index = None
+            df = pd.DataFrame(columns=metric_names, index=index)
+        else:
+            col_names = list(qr.data[0].keys())
+            rows = [
+                [self._normalize_cell_value(v) for v in row.values()]
+                for row in qr.data
+            ]
+            df = pd.DataFrame(rows, columns=col_names)
+            selected_cols = dimension_aliases + metric_names
+            df = df[selected_cols]
+            if dimension_aliases:
+                df = df.set_index(dimension_aliases)
+                df = df.sort_index(
+                    ascending=True,
+                    key=lambda idx: idx.map(
+                        lambda v: (0, 0) if pd.isna(v) else (1, v)
+                    ),
+                )
+
+        df = self._postprocess_final_df(
+            df,
+            metrics,
+            dimensions,
+            row_filters,
+            rollup,
+            pivot,
+            order_by,
+            limit,
+            limit_first,
+            technicals,
+            rounding,
+        )
+        if _debug_enabled():
+            dbg(df)
+        dbg("Final result took %.3fs" % (time.time() - start))
+        return df
+
+
+class SQLiteMemoryCombinedResult(BaseCombinedResult):
+    """Combine query results in an in-memory SQLite database"""
+
+    def get_conn(self):
+        """Get a SQLite memory database connection"""
+        return connect(":memory:")
+
+    def get_cursor(self, conn):
+        """Get a SQLite cursor from the connection"""
+        conn.row_factory = Row
+        return conn.cursor()
+
+    def create_table(self):
+        """Create a table in the SQLite database to store the combined result"""
+        self._loaded_row_count = 0
+        self._dims_index_created = False
+        q_table = _quote_sqlite_ident(self.table_name)
+        column_clauses = ['"row_hash" TEXT NOT NULL PRIMARY KEY']
+
+        for field_name, field in self.ds_dimensions.items():
+            type_str = str(to_sqlite_type(field.sa_type))
+            clause = "%s %s DEFAULT NULL" % (_quote_sqlite_ident(field_name), type_str)
+            column_clauses.append(clause)
+
+        for field_name, field in self.ds_metrics.items():
+            type_str = str(to_sqlite_type(field.sa_type))
+            clause = "%s %s DEFAULT NULL" % (_quote_sqlite_ident(field_name), type_str)
+            column_clauses.append(clause)
+
+        create_sql = "CREATE TEMP TABLE %s (%s) WITHOUT ROWID" % (
+            q_table,
+            ", ".join(column_clauses),
+        )
+        if _debug_enabled():
+            dbg(create_sql)
+
+        self.cursor.execute(create_sql)
+        self.conn.commit()
+
+    def _build_insert_sql_template(self, columns):
+        """Build the parameterized INSERT ... ON CONFLICT SQL statement once
+        per query result."""
+        q_table = _quote_sqlite_ident(self.table_name)
+        q_cols = [_quote_sqlite_ident(c) for c in columns]
+        placeholder = "(%s)" % (", ".join(["?"] * (1 + len(columns))))
+        columns_clause = '"row_hash", ' + ", ".join(q_cols)
+
+        sql = "INSERT INTO %s (%s) VALUES %s" % (
+            q_table,
+            columns_clause,
+            placeholder,
+        )
+
+        primary_dims = set(self.primary_ds_dimensions)
+        update_clauses = [
+            "%s=excluded.%s" % (_quote_sqlite_ident(k), _quote_sqlite_ident(k))
+            for k in columns
+            if k not in primary_dims
+        ]
+        if update_clauses:
+            sql += ' ON CONFLICT("row_hash") DO UPDATE SET ' + ", ".join(update_clauses)
+
+        return sql
+
+    def load_table(self):
+        """Load the combined result table"""
+        chunk_size = zillion_config["LOAD_TABLE_CHUNK_SIZE"]
+        for qr in self.ds_query_results:
+            if not qr.data:
+                continue
+            columns = list(qr.data[0].keys())
+            insert_sql = self._build_insert_sql_template(columns)
+            for rows in chunks(qr.data, chunk_size):
+                values = self._prepare_bulk_insert_values(rows)
+                self.cursor.executemany(insert_sql, values)
+                self._loaded_row_count += len(values)
+            self.conn.commit()
+
+    def ifnull_clause(self, column_clause, ifnull_value):
+        """Produce an ifnull clause specific to this database dialect"""
+        return f"IFNULL({column_clause}, {ifnull_value})"
+
+    def _field_select_clause(self, field, ifnull_clause=None):
+        """Get a SQLite-safe select clause for a field, quoting non-formula
+        column identifiers."""
+        if isinstance(field, FormulaField):
+            return field.get_final_select_clause(
+                self.warehouse,
+                adhoc_fms=self.adhoc_datasources,
+                ifnull_clause=ifnull_clause,
+            )
+        q_name = _quote_sqlite_ident(field.name)
+        if getattr(field, "ifnull", None) is not None and ifnull_clause is not None:
+            return ifnull_clause(q_name, field.ifnull)
+        return q_name
+
+    def get_metric_clause(self, metric, has_formula_dims):
+        """Get a select clause for a metric including aggregation"""
+        aggr = metric.aggregation.lower()
+        q_alias = _quote_sqlite_ident(metric.name)
+        clause = self._field_select_clause(metric, ifnull_clause=self.ifnull_clause)
+
+        if aggr == AggregationTypes.SUM:
+            return "SUM(%s) as %s" % (clause, q_alias)
+        if aggr == AggregationTypes.MEAN:
+            if metric.weighting_metric:
+                w_metrics = self.warehouse.get_metric(
+                    metric.weighting_metric, adhoc_fms=self.adhoc_datasources
+                )
+                w_clause = self._field_select_clause(
+                    w_metrics, ifnull_clause=self.ifnull_clause
+                )
+                # Mask weights to rows where the metric value is non-null so
+                # NULL metric rows do not inflate the denominator. Keep
+                # `1.0 * %s` unparenthesized around `clause` so SQLite does not
+                # perform integer division inside formulas like `revenue/leads`.
+                return (
+                    "1.0 * SUM((1.0 * %s) * (%s)) / "
+                    "NULLIF(SUM(CASE WHEN (%s) IS NOT NULL THEN (%s) END), 0) as %s"
+                    % (clause, w_clause, clause, w_clause, q_alias)
+                )
+            else:
+                return "AVG(1.0 * %s) as %s" % (clause, q_alias)
+        if aggr == AggregationTypes.MIN:
+            return "MIN(%s) as %s" % (clause, q_alias)
+        if aggr == AggregationTypes.MAX:
+            return "MAX(%s) as %s" % (clause, q_alias)
+        if aggr in (AggregationTypes.COUNT, AggregationTypes.COUNT_DISTINCT):
+            if has_formula_dims and aggr == AggregationTypes.COUNT_DISTINCT:
+                self.add_warning(
+                    f"COUNT DISTINCT metric {metric.name} may not aggregate correctly due to formula dimensions"
+                )
+            return "SUM(%s) as %s" % (clause, q_alias)
+
+        raise AssertionError(f"Can not translate aggregation type: {aggr}")
+
+    def get_final_result(
+        self,
+        metrics,
+        dimensions,
+        row_filters,
+        rollup,
+        pivot,
+        order_by,
+        limit,
+        limit_first,
+    ):
+        """Get the final result from the combined result table"""
+        start = time.time()
+        columns = []
+        dimension_aliases = []
+        custom_sorts = []
+        formula_dims = []
+        default_order_by = []
+
+        for dim in dimensions.values():
+            if isinstance(dim, FormulaDimension):
+                formula_dims.append(dim)
+            columns.append(
+                "%s as %s"
+                % (
+                    self._field_select_clause(dim),
+                    _quote_sqlite_ident(dim.name),
+                )
+            )
+            dimension_aliases.append(dim.name)
+            if getattr(dim, "sorter", None):
+                custom_sorts.append((dim.name, OrderByTypes.ASC))
+            default_order_by.append((dim.name, OrderByTypes.ASC))
+
+        if custom_sorts and not order_by:
+            # We still need to do ordering even if no order_by was specified
+            # if some of the dimensions use custom sorting.
+            order_by = default_order_by
+
+        technicals = {}
+        rounding = {}
+        added_metrics = set()
+        only_weighted_metrics = set()
+
+        for metric in metrics.values():
+            if metric.name not in added_metrics:
+                if metric.technical:
+                    technicals[metric.name] = metric.technical
+                if metric.rounding is not None:
+                    rounding[metric.name] = metric.rounding
+                columns.append(self.get_metric_clause(metric, formula_dims))
+                added_metrics.add(metric.name)
+
+            if metric.weighting_metric:
+                weighting_metric = self.warehouse.get_metric(
+                    metric.weighting_metric, adhoc_fms=self.adhoc_datasources
+                )
+                wm_name = weighting_metric.name
+                if wm_name not in added_metrics:
+                    columns.append(
+                        self.get_metric_clause(weighting_metric, formula_dims)
+                    )
+                    added_metrics.add(wm_name)
+                    if wm_name not in metrics:
+                        only_weighted_metrics.add(wm_name)
+
+        has_extra_dims = (
+            bool(dimension_aliases)
+            and len(self.ds_dimensions) != len(dimension_aliases)
+        )
+        if (
+            has_extra_dims
+            and not formula_dims
+            and not self._dims_index_created
+            and self._loaded_row_count > 1000
+        ):
+            index_sql = "CREATE INDEX idx_dims ON %s (%s)" % (
+                _quote_sqlite_ident(self.table_name),
+                ", ".join(_quote_sqlite_ident(d) for d in dimension_aliases),
+            )
+            if _debug_enabled():
+                dbgsql(index_sql)
+            self.cursor.execute(index_sql)
+            self._dims_index_created = True
+
+        sql = self._get_final_select_sql(columns, dimension_aliases, formula_dims)
+
+        df = pd.read_sql(sql, self.conn, index_col=dimension_aliases or None)
+
+        df = self._postprocess_final_df(
+            df,
+            metrics,
+            dimensions,
+            row_filters,
+            rollup,
+            pivot,
+            order_by,
+            limit,
+            limit_first,
+            technicals,
+            rounding,
+            only_weighted_metrics=only_weighted_metrics,
+        )
+
+        if _debug_enabled():
+            dbg(df)
+        dbg("Final result took %.3fs" % (time.time() - start))
+        return df
+
+    def clean_up(self):
+        """Clean up the SQLite combined result table"""
+        drop_sql = "DROP TABLE IF EXISTS %s" % _quote_sqlite_ident(self.table_name)
+        self.cursor.execute(drop_sql)
+        self.conn.commit()
+        self.conn.close()
+
+    def _select_all(self):
+        """Helper to get all rows from the combined result table"""
+        qr = self.cursor.execute(
+            "SELECT * FROM %s" % _quote_sqlite_ident(self.table_name)
+        )
+        return [OrderedDict(row) for row in qr.fetchall()]
+
+    def _get_final_select_sql(self, columns, dimension_aliases, formula_dims):
+        """Create the final select SQL statement"""
+        columns_clause = ", ".join(columns)
+        order_clause = "1"
+        group_by_clause = '"row_hash"'
+
+        if dimension_aliases:
+            has_extra_dims = len(self.ds_dimensions) != len(dimension_aliases)
+            q_dims = [_quote_sqlite_ident(d) for d in dimension_aliases]
+            order_clause = ", ".join(["%s ASC" % d for d in q_dims])
+            if formula_dims or has_extra_dims:
+                # Formula dims can change the grouping at the combined query
+                # level so we need to explicitly group by requested dimensions
+                # instead of the row hash which could be more granular.
+                group_by_clause = ", ".join(q_dims)
+
+        sql = "SELECT %s FROM %s GROUP BY %s ORDER BY %s" % (
+            columns_clause,
+            _quote_sqlite_ident(self.table_name),
+            group_by_clause,
+            order_clause,
+        )
+        if _debug_enabled():
+            dbg("\n" + sqlformat(sql))
+        return sql
+
+    def _prepare_bulk_insert_values(self, rows):
+        """Prepare parameter tuples for bulk SQLite insertion."""
+        values = []
+        for row in rows:
+            row_values = [self._get_row_hash(row)]
+            for value in row.values():
+                if isinstance(value, decimal.Decimal):
+                    value = float(value)
+                row_values.append(value)
+            values.append(row_values)
+        return values
+
+    def _get_bulk_insert_sql(self, rows):
+        """Get a bulk SQL statement and parameter list to insert rows into the
+        combined result table."""
+        columns = list(rows[0].keys())
+        return (
+            self._build_insert_sql_template(columns),
+            self._prepare_bulk_insert_values(rows),
+        )
 
 
 class Report(ExecutionStateMixin):
@@ -1900,7 +2132,6 @@ class Report(ExecutionStateMixin):
             summaries = [x.summary for x in query_results]
 
             self._raise_if_killed()
-            cr = self._create_combined_result(query_results)
 
             used_metrics = self.metrics
             if self.is_partial:
@@ -1918,6 +2149,8 @@ class Report(ExecutionStateMixin):
                         )
                         continue
                     used_metrics[metric_name] = metric
+
+            cr = self._create_combined_result(query_results, used_metrics=used_metrics)
 
             try:
                 self._raise_if_killed()
@@ -2075,7 +2308,10 @@ class Report(ExecutionStateMixin):
             if is_int(value):
                 # The value is assumed to be a report spec ID
                 report = self.load(
-                    self.warehouse, value, adhoc_datasources=adhoc_datasources
+                    self.warehouse,
+                    value,
+                    adhoc_datasources=adhoc_datasources,
+                    report_depth=self.report_depth + 1,
                 )
             elif isinstance(value, dict):
                 # The value is assumed to be a dict of report params
@@ -2088,7 +2324,7 @@ class Report(ExecutionStateMixin):
             else:
                 raise ReportException(f"Invalid {op} criteria value: {value}")
 
-            if field not in report.get_dimension_grain():
+            if field not in (report.get_dimension_grain() or set()):
                 raise ReportException(
                     f"Invalid subreport, missing required dimension: {field}"
                 )
@@ -2197,15 +2433,19 @@ class Report(ExecutionStateMixin):
 
         **Returns:**
 
-        (*list*) - A list of query execution results
+        (*list*) - A list of query execution results in query order
 
         """
-        # TODO: If any query times out, the entire report fails. It might be
-        # better if partial results could be returned.
+        if not queries:
+            return []
+
         finished = {}
         timeout = zillion_config["DATASOURCE_QUERY_TIMEOUT"]
-        workers = min(
-            zillion_config.get("DATASOURCE_QUERY_WORKERS", len(queries)), len(queries)
+        config_workers = zillion_config.get("DATASOURCE_QUERY_WORKERS", None)
+        workers = (
+            min(int(config_workers), len(queries))
+            if config_workers
+            else len(queries)
         )
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -2213,14 +2453,29 @@ class Report(ExecutionStateMixin):
             for i, query in enumerate(queries):
                 label = self._get_query_label("%s / %s" % (i + 1, len(queries)))
                 future = executor.submit(query.execute, timeout=timeout, label=label)
-                futures_map[future] = query
+                futures_map[future] = (i, query)
 
-            for future in as_completed(futures_map):
-                data = future.result()
-                query = futures_map[future]
-                finished[future] = data
+            try:
+                for future in as_completed(futures_map):
+                    idx, query = futures_map[future]
+                    finished[idx] = future.result()
+            except Exception:
+                # Cancel queued futures and kill running sibling queries so the
+                # executor does not block waiting for slow peers to finish.
+                for other_future, (_, other_query) in futures_map.items():
+                    if other_future.done():
+                        continue
+                    if not other_future.cancel():
+                        try:
+                            other_query.kill()
+                        except Exception as kill_exc:
+                            warn(
+                                "Failed to kill sibling query after error: %s"
+                                % kill_exc
+                            )
+                raise
 
-        return finished.values()
+        return [finished[i] for i in range(len(queries))]
 
     def _execute_ds_queries(self, queries):
         """Execute a set of DataSource queries. The DATASOURCE_QUERY_MODE config
@@ -2337,27 +2592,60 @@ class Report(ExecutionStateMixin):
             )
             queries.append(query)
 
-        for query in queries:
-            dbgsql(sqla_compile(query.select))
+        if _debug_enabled():
+            for query in queries:
+                dbgsql(sqla_compile(query.select))
 
         return queries
 
-    def _create_combined_result(self, ds_query_results):
-        """Create a single combined result from the datasource query resultss
+    def _can_use_direct_combined_result(self, ds_query_results, used_metrics):
+        """Return True when a single-query result can bypass the SQLite
+        combined-result table without changing semantics."""
+        if len(ds_query_results) != 1:
+            return False
+        if any(isinstance(dim, FormulaDimension) for dim in self.dimensions.values()):
+            return False
+        if len(self.ds_dimensions) != len(self.dimensions) or set(
+            self.ds_dimensions.keys()
+        ) != set(self.dimensions.keys()):
+            return False
+        if any(isinstance(m, FormulaField) for m in used_metrics.values()):
+            return False
+        if any(getattr(m, "weighting_metric", None) for m in used_metrics.values()):
+            return False
+        if any(getattr(m, "ifnull", None) is not None for m in used_metrics.values()):
+            return False
+        if not self.dimensions and len(ds_query_results[0].data) > 1:
+            return False
+        return True
+
+    def _create_combined_result(self, ds_query_results, used_metrics=None):
+        """Create a single combined result from the datasource query results
 
         **Parameters:**
 
         * **ds_query_results** - (*list*) A list of DataSourceQueryResult
         objects
+        * **used_metrics** - (*OrderedDict, optional*) Metrics included in the
+        final report result
 
         """
         start = time.time()
-        result = SQLiteMemoryCombinedResult(
-            self.warehouse,
-            ds_query_results,
-            list(self.ds_dimensions.keys()),
-            adhoc_datasources=self.adhoc_datasources,
-        )
+        target_metrics = used_metrics if used_metrics is not None else self.metrics
+        if self._can_use_direct_combined_result(ds_query_results, target_metrics):
+            result = DirectCombinedResult(
+                self.warehouse,
+                ds_query_results,
+                list(self.ds_dimensions.keys()),
+                adhoc_datasources=self.adhoc_datasources,
+            )
+        else:
+            result = SQLiteMemoryCombinedResult(
+                self.warehouse,
+                ds_query_results,
+                list(self.ds_dimensions.keys()),
+                adhoc_datasources=self.adhoc_datasources,
+            )
         dbg("Combined result took %.3fs" % (time.time() - start))
         return result
 
@@ -2594,11 +2882,11 @@ class ReportResult(PrintMixin):
     def df_display(self):
         """Get the rows of the dataframe with data in display format. This
         includes replacing rollup markers with display values"""
-        df = self.df
+        df = self.df.copy(deep=False)
         if self.rollup:
             df = df.rename(index={ROLLUP_INDEX_LABEL: ROLLUP_INDEX_DISPLAY_LABEL})
         if self.dimensions:
-            df.index.names = [
-                v.display_name or v.name for v in self.dimensions.values()
-            ]
+            df.index = df.index.set_names(
+                [v.display_name or v.name for v in self.dimensions.values()]
+            )
         return df.rename(columns=self.display_name_map)

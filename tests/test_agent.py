@@ -737,3 +737,164 @@ def test_answer_question_openai_e2e(config):
     assert result.summary
     assert result.data is not None
     assert result.plan.report_specs[0]["dimensions"] == ["partner_name"]
+
+
+def test_infer_merge_keys_uses_dimensions_not_shared_metrics():
+    report_a = ExecutedQuestionReport(
+        index=0,
+        spec={"metrics": ["revenue"], "dimensions": ["date"]},
+        result=SimpleNamespace(
+            df=pd.DataFrame(
+                {"revenue": [10.0, 20.0]},
+                index=pd.Index(["2024-01-01", "2024-01-02"], name="date"),
+            ),
+            rowcount=2,
+        ),
+    )
+    report_b = ExecutedQuestionReport(
+        index=1,
+        spec={"metrics": ["revenue"], "dimensions": ["date"]},
+        result=SimpleNamespace(
+            df=pd.DataFrame(
+                {"revenue": [99.0, 88.0]},
+                index=pd.Index(["2024-01-01", "2024-01-02"], name="date"),
+            ),
+            rowcount=2,
+        ),
+    )
+
+    combined = agent_module.combine_report_data([report_a, report_b], combine_strategy="auto")
+    assert list(combined.columns) == ["date", "revenue", "report_1_revenue"]
+    assert len(combined) == 2
+    assert combined.loc[combined["date"] == "2024-01-01", "revenue"].iloc[0] == 10.0
+    assert (
+        combined.loc[combined["date"] == "2024-01-01", "report_1_revenue"].iloc[0]
+        == 99.0
+    )
+
+
+def test_combine_report_data_single_report_respects_strategy():
+    report_a = ExecutedQuestionReport(
+        index=0,
+        spec={"metrics": ["revenue"], "dimensions": ["date"]},
+        result=SimpleNamespace(
+            df=pd.DataFrame(
+                {"revenue": [10.0]},
+                index=pd.Index(["2024-01-01"], name="date"),
+            ),
+            rowcount=1,
+        ),
+    )
+
+    sep = agent_module.combine_report_data([report_a], combine_strategy="separate")
+    assert isinstance(sep, dict)
+    assert list(sep.keys()) == ["report_0"]
+
+    concat = agent_module.combine_report_data(
+        [report_a], combine_strategy="concat_rows"
+    )
+    assert "report_index" in concat.columns
+    assert concat["report_index"].tolist() == [0]
+
+    with pytest.raises(ValueError, match="Unsupported combine strategy"):
+        agent_module.combine_report_data([report_a], combine_strategy="bogus")
+
+
+def test_execute_question_plan_validates_wrangling_steps_before_execution():
+    executed = []
+
+    class TrackingWarehouse:
+        def execute(self, **spec):
+            executed.append(spec)
+            raise AssertionError("Should not execute reports when wrangling is invalid")
+
+    plan = QuestionPlan(
+        question="Revenue by date",
+        model="gpt-5.4",
+        report_specs=[{"metrics": ["revenue"], "dimensions": ["date"]}],
+        wrangling_steps=[{"operation": "select_columns", "columns": ["missing_col"]}],
+    )
+    with pytest.raises(ValueError, match="unknown columns"):
+        execute_question_plan(TrackingWarehouse(), plan)
+    assert executed == []
+
+    bad_fillna_plan = QuestionPlan(
+        question="Revenue by date",
+        model="gpt-5.4",
+        report_specs=[{"metrics": ["revenue"], "dimensions": ["date"]}],
+        wrangling_steps=[{"operation": "fillna"}],
+    )
+    with pytest.raises(ValueError, match="fillna requires a 'value'"):
+        execute_question_plan(TrackingWarehouse(), bad_fillna_plan)
+    assert executed == []
+
+
+def test_agent_reuses_validated_report_without_rebuilding(monkeypatch, config):
+    from zillion.report import Report as RealReport
+
+    warehouse = Warehouse(config=config)
+    build_count = []
+    orig_init = RealReport.__init__
+
+    def counting_init(self, *args, **kwargs):
+        build_count.append(1)
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealReport, "__init__", counting_init)
+    monkeypatch.setattr(
+        agent_module,
+        "_run_planning_agent",
+        lambda *args, **kwargs: {
+            "report_specs": [{"metrics": ["revenue"], "dimensions": ["partner_name"]}],
+            "combine_strategy": "auto",
+        },
+    )
+    monkeypatch.setattr(
+        agent_module,
+        "_run_summary_agent",
+        lambda **kwargs: "Done.",
+    )
+
+    result = answer_warehouse_question(warehouse, "revenue by partner_name")
+    assert result.summary == "Done."
+    assert len(build_count) == 1
+
+
+def test_agent_chained_wrangling_validation_tracks_renames_and_rejects_bad_args():
+    specs = [{"metrics": ["revenue"], "dimensions": ["date"]}]
+
+    # Valid chain: rename -> sort_values -> filter_rows using renamed column
+    agent_module._validate_wrangling_steps(
+        [
+            {"operation": "rename_columns", "mapping": {"revenue": "net_rev"}},
+            {"operation": "sort_values", "by": ["net_rev"], "ascending": [False]},
+            {"operation": "filter_rows", "filters": [["net_rev", ">", 0]]},
+        ],
+        report_specs=specs,
+    )
+
+    # Referencing pre-rename column name after rename fails upfront
+    with pytest.raises(ValueError, match="unknown column"):
+        agent_module._validate_wrangling_steps(
+            [
+                {"operation": "rename_columns", "mapping": {"revenue": "net_rev"}},
+                {"operation": "filter_rows", "filters": [["revenue", ">", 0]]},
+            ],
+            report_specs=specs,
+        )
+
+    # Mismatched sort_values ascending length fails upfront
+    with pytest.raises(ValueError, match="ascending"):
+        agent_module._validate_wrangling_steps(
+            [{"operation": "sort_values", "by": ["date"], "ascending": [True, False]}],
+            report_specs=specs,
+        )
+
+    # Invalid filter_rows operator fails upfront
+    with pytest.raises(ValueError, match="Unsupported filter operator"):
+        agent_module._validate_wrangling_steps(
+            [{"operation": "filter_rows", "filters": [["revenue", "like", "%1%"]]}],
+            report_specs=specs,
+        )
+
+

@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import defaultdict, deque
 import datetime
 import os
 import random
@@ -140,7 +140,13 @@ def _parse_datetime_value(value, fmt):
         return value
     if isinstance(value, datetime.date):
         return datetime.datetime.combine(value, datetime.time())
-    return datetime.datetime.strptime(str(value), fmt)
+    text = str(value)
+    try:
+        return datetime.datetime.strptime(text, fmt)
+    except ValueError:
+        if fmt == "%Y-%m-%d %H:%M:%S":
+            return datetime.datetime.fromisoformat(text)
+        raise
 
 
 def _parse_temporal_point(kind, value):
@@ -189,11 +195,10 @@ def _criteria_to_temporal_clauses(kind, op, value):
             return [("!=", _parse_temporal_point(kind, value))]
         return [
             (
-                "not between",
+                "not_in_half_open",
                 [
                     _parse_temporal_point(kind, value),
-                    _temporal_point_upper_bound(kind, value)
-                    - datetime.timedelta(seconds=1),
+                    _temporal_point_upper_bound(kind, value),
                 ],
             )
         ]
@@ -220,13 +225,22 @@ def _criteria_to_temporal_clauses(kind, op, value):
             ),
         ]
     if op == "not between":
+        if kind == "datetime":
+            return [
+                (
+                    "not between",
+                    [
+                        _parse_temporal_point(kind, value[0]),
+                        _parse_temporal_point(kind, value[1]),
+                    ],
+                )
+            ]
         return [
             (
-                "not between",
+                "not_in_half_open",
                 [
                     _parse_temporal_point(kind, value[0]),
-                    _temporal_point_upper_bound(kind, value[1])
-                    - datetime.timedelta(seconds=1),
+                    _temporal_point_upper_bound(kind, value[1]),
                 ],
             )
         ]
@@ -504,6 +518,14 @@ def metadata_from_connect(connect, ds_name):
     return result
 
 
+def _engine_has_table(engine, table_name, schema=None):
+    """Check whether a table exists across SQLAlchemy 1.3 and 1.4+."""
+    inspector = sa.inspect(engine)
+    if hasattr(inspector, "has_table"):
+        return inspector.has_table(table_name, schema=schema)
+    return engine.has_table(table_name, schema=schema)
+
+
 def reflect_metadata(metadata, reflect_only=None):
     """Reflect the metadata object from the connection. If reflect_only is
     passed, reflect only the tables specified in that list"""
@@ -525,10 +547,15 @@ def reflect_metadata(metadata, reflect_only=None):
     schemas = filter_dialect_schemas(schemas, dialect)
 
     for schema in schemas:
-        only = only_schema_tables.get(schema, []) or []
-        if only_tables:
-            only.extend(only_tables)
-        metadata.reflect(schema=schema, views=True, only=only or None)
+        if reflect_only:
+            only = list(only_schema_tables.get(schema, []))
+            if only_tables:
+                only.extend(only_tables)
+            if not only:
+                continue
+            metadata.reflect(schema=schema, views=True, only=only)
+        else:
+            metadata.reflect(schema=schema, views=True)
 
 
 def get_adhoc_datasource_filename(ds_name):
@@ -703,13 +730,17 @@ class Join(PrintMixin):
         for table_name in join_part.table_names:
             self.table_names.add(table_name)
 
+    def copy(self):
+        """Return a shallow copy of this Join with independent mutable containers."""
+        return self.__class__(list(self.join_parts), dict(self.field_map))
+
     def get_covered_fields(self):
         """Generate a list of all possible fields this can cover"""
         fields = set()
         for table_name in self.table_names:
             table = self.datasource.metadata.tables[table_name]
-            covered_fields = get_table_fields(table)
-            fields = fields | covered_fields
+            covered_fields = self.datasource._get_table_fields(table)
+            fields |= covered_fields
         return fields
 
     def add_field(self, field):
@@ -717,9 +748,8 @@ class Join(PrintMixin):
         raiseif(field in self.field_map, "Field %s is already in field map" % field)
         for table_name in self.table_names:
             table = self.datasource.metadata.tables[table_name]
-            covered_fields = get_table_fields(table)
-            if field in covered_fields:
-                column = get_table_field_column(table, field)
+            column = self.datasource._get_table_field_column_if_present(table, field)
+            if column is not None:
                 self.field_map[field] = column
                 return
         raise ZillionException(
@@ -826,6 +856,12 @@ class DataSource(FieldManagerMixin, PrintMixin):
         self._metrics = {}
         self._dimensions = {}
         self._graph = None
+        self._table_fields = {}
+        self._table_field_columns = {}
+        self._field_to_columns = {}
+        self._field_to_tables = {}
+        self._reachable_fields = {}
+        self._join_cache = {}
         self.prefix_with = None
         reflect = False
 
@@ -919,6 +955,18 @@ class DataSource(FieldManagerMixin, PrintMixin):
             raise ZillionException("Table %s is not active" % fullname)
         return table
 
+    def _get_table_fields(self, table):
+        cached = self._table_fields.get(table.fullname)
+        if cached is not None:
+            return cached
+        return get_table_fields(table)
+
+    def _get_table_field_column_if_present(self, table, field_name):
+        col_map = self._table_field_columns.get(table.fullname)
+        if col_map is not None:
+            return col_map.get(field_name)
+        return _get_table_field_column_if_present(table, field_name)
+
     def get_tables_with_field(self, field_name, table_type=None):
         """Get a list of Tables that have a field
 
@@ -932,6 +980,12 @@ class DataSource(FieldManagerMixin, PrintMixin):
         (*list*) - A list of Table objects
 
         """
+        if self._field_to_tables:
+            tables = self._field_to_tables.get(field_name, ())
+            if table_type:
+                return [t for t in tables if t.zillion.type == table_type]
+            return list(tables)
+
         tables = []
         for table in self.metadata.tables.values():
             if not is_active(table):
@@ -952,6 +1006,9 @@ class DataSource(FieldManagerMixin, PrintMixin):
 
     def get_columns_with_field(self, field_name):
         """Get a list of column objects that support a field"""
+        if self._field_to_columns:
+            return list(self._field_to_columns.get(field_name, ()))
+
         columns = []
         for table in self.metadata.tables.values():
             if not is_active(table):
@@ -1015,7 +1072,14 @@ class DataSource(FieldManagerMixin, PrintMixin):
 
         self.prefix_with = config.get("prefix_with", None)
 
+        self._table_fields = {}
+        self._table_field_columns = {}
+        self._field_to_columns = {}
+        self._field_to_tables = {}
+        self._reachable_fields = {}
+        self._join_cache = {}
         self._populate_fields(config)
+        self._invalidate_field_cache()
 
         self._build_graph()
 
@@ -1096,7 +1160,120 @@ class DataSource(FieldManagerMixin, PrintMixin):
         """Find graph descendents of the table"""
         return nx.descendants(self._graph, table.fullname)
 
-    def get_possible_joins(self, table, grain):
+    def _get_valid_first_hops(self, table):
+        """Return outgoing neighbor table names from `table` that do not use
+        any of `table`'s incomplete_dimensions, preferring neighbors that share
+        `table`'s primary key."""
+        table_name = table.fullname
+        incomplete_dims = set(table.zillion.incomplete_dimensions or [])
+        main_pk = table.zillion.primary_key
+        pk_hops = []
+        other_hops = []
+        for nbr in self._graph.successors(table_name):
+            if incomplete_dims:
+                edge_fields = self._graph.edges[table_name, nbr]["join_fields"]
+                if incomplete_dims & set(edge_fields):
+                    continue
+            if (
+                main_pk
+                and self.get_table(nbr, check_active=False).zillion.primary_key
+                == main_pk
+            ):
+                pk_hops.append(nbr)
+            else:
+                other_hops.append(nbr)
+        return pk_hops + other_hops
+
+    def _shortest_path_to_dimension(self, table, dimension, valid_first_hops):
+        """Find the shortest valid join path from `table` to any table
+        providing `dimension` using BFS."""
+        dim_columns = self.get_columns_with_field(dimension)
+        dim_column_table_map = {c.table.fullname: c for c in dim_columns}
+        if not dim_column_table_map:
+            return None
+
+        start = table.fullname
+        if start in dim_column_table_map:
+            return join_from_path(
+                self, [start], field_map={dimension: dim_column_table_map[start]}
+            )
+
+        visited = {start}
+        queue = deque()
+        for nbr in valid_first_hops:
+            if nbr in visited:
+                continue
+            visited.add(nbr)
+            path = [start, nbr]
+            if nbr in dim_column_table_map:
+                return join_from_path(
+                    self, path, field_map={dimension: dim_column_table_map[nbr]}
+                )
+            queue.append(path)
+
+        while queue:
+            path = queue.popleft()
+            curr = path[-1]
+            for nbr in self._graph.successors(curr):
+                if nbr in visited:
+                    continue
+                visited.add(nbr)
+                next_path = path + [nbr]
+                if nbr in dim_column_table_map:
+                    return join_from_path(
+                        self,
+                        next_path,
+                        field_map={dimension: dim_column_table_map[nbr]},
+                    )
+                queue.append(next_path)
+
+        return None
+
+    def _get_active_subgraph_nodes(self, table, missing_grain, valid_first_hops):
+        """Restrict the join search graph to nodes reachable from `table` that
+        can also reach at least one target table for `missing_grain`."""
+        start = table.fullname
+        forward_nodes = {start}
+        queue = deque()
+        for nbr in valid_first_hops:
+            if nbr not in forward_nodes:
+                forward_nodes.add(nbr)
+                queue.append(nbr)
+        while queue:
+            curr = queue.popleft()
+            for nbr in self._graph.successors(curr):
+                if nbr not in forward_nodes:
+                    forward_nodes.add(nbr)
+                    queue.append(nbr)
+
+        target_nodes = set()
+        for dim in missing_grain:
+            dim_targets = {
+                c.table.fullname
+                for c in self.get_columns_with_field(dim)
+                if c.table.fullname in forward_nodes
+            }
+            if not dim_targets:
+                return None
+            target_nodes |= dim_targets
+
+        active_nodes = set(target_nodes)
+        rev_queue = deque(target_nodes)
+        valid_first_hop_set = set(valid_first_hops)
+        while rev_queue:
+            curr = rev_queue.popleft()
+            for pred in self._graph.predecessors(curr):
+                if pred not in forward_nodes or pred in active_nodes:
+                    continue
+                if pred == start and curr not in valid_first_hop_set:
+                    continue
+                active_nodes.add(pred)
+                rev_queue.append(pred)
+
+        active_nodes.add(start)
+        return active_nodes
+
+    def get_possible_joins(self, table, grain, return_all_candidates=False):
         """This takes a given table (usually a metric table) and tries to find
         one or more joins to each dimension of the grain. It's possible some of
         these joins satisfy other parts of the grain too which leaves room for
@@ -1108,10 +1285,12 @@ class DataSource(FieldManagerMixin, PrintMixin):
         * **table** - (*SQLAlchemy Table*) Table to analyze for joins to grain
         * **grain** - (*iterable*) An iterable of dimension names that the given
         table must join to
+        * **return_all_candidates** - (*bool, optional*) If True, return all
+        candidate joins ordered by table count rather than only the shortest.
 
         **Returns:**
 
-        (*dict*) - A mapping of dimension -> dimension joins
+        (*dict*) - A mapping of Join -> covered dimension set
 
         """
         raiseifnot(
@@ -1123,25 +1302,163 @@ class DataSource(FieldManagerMixin, PrintMixin):
             dbg("No grain specified, ignoring joins")
             return None
 
+        grain_set = set(grain)
+        table_fields = self._get_table_fields(table)
+        missing_grain = grain_set - table_fields
+
+        if not missing_grain:
+            field_map = {
+                dim: self._get_table_field_column_if_present(table, dim)
+                for dim in grain_set
+            }
+            return {join_from_path(self, [table.fullname], field_map=field_map): set(grain_set)}
+
+        reachable = self._reachable_fields.get(table.fullname)
+        if reachable is not None and not missing_grain.issubset(reachable):
+            dbg(
+                "table %s can not satisfy missing grain %s"
+                % (table.fullname, missing_grain - reachable)
+            )
+            return None
+
+        cache_key = (
+            table.fullname,
+            frozenset(grain_set),
+            bool(return_all_candidates),
+            zillion_config.get("DATASOURCE_MAX_JOINS", None),
+            zillion_config.get("DATASOURCE_MAX_JOIN_CANDIDATES", None),
+        )
+        if cache_key in self._join_cache:
+            cached = self._join_cache[cache_key]
+            if cached is None:
+                return None
+            return {join.copy(): set(dims) for join, dims in cached}
+
+        valid_first_hops = self._get_valid_first_hops(table)
+
+        if len(missing_grain) == 1 and not return_all_candidates:
+            only_dim = next(iter(missing_grain))
+            join = self._shortest_path_to_dimension(table, only_dim, valid_first_hops)
+            if not join:
+                dbg(
+                    "table %s can not satisfy dimension %s"
+                    % (table.fullname, only_dim)
+                )
+                self._join_cache[cache_key] = None
+                return None
+            join.add_fields(grain_set)
+            cached = [(join.copy(), frozenset(grain_set))]
+            self._join_cache[cache_key] = cached
+            return {join: set(grain_set)}
+
+        active_nodes = self._get_active_subgraph_nodes(
+            table, missing_grain, valid_first_hops
+        )
+        if not active_nodes:
+            self._join_cache[cache_key] = None
+            return None
+
         possible_dim_joins = {}
-        for dimension in grain:
-            dim_joins = self._find_joins_to_dimension(table, dimension)
+        for dimension in missing_grain:
+            dim_joins = self._find_joins_to_dimension(
+                table,
+                dimension,
+                active_nodes=active_nodes,
+                valid_first_hops=valid_first_hops,
+            )
             if not dim_joins:
                 dbg(
                     "table %s can not satisfy dimension %s"
                     % (table.fullname, dimension)
                 )
+                self._join_cache[cache_key] = None
                 return None
 
             possible_dim_joins[dimension] = dim_joins
 
-        possible_joins = self._consolidate_field_joins(table, grain, possible_dim_joins)
+        possible_joins = self._consolidate_field_joins(
+            table,
+            missing_grain,
+            possible_dim_joins,
+            full_grain=grain_set,
+            return_all_candidates=return_all_candidates,
+        )
+        if not possible_joins:
+            self._join_cache[cache_key] = None
+            return None
+
+        self._join_cache[cache_key] = [
+            (join.copy(), frozenset(dims)) for join, dims in possible_joins.items()
+        ]
         dbg("possible joins:")
         dbg(possible_joins)
         return possible_joins
 
+    def _table_sets_for_table_list(
+        self, tables, field, grain, criteria=None, stop_on_direct=False
+    ):
+        """Find valid TableSets for a list of tables (typically within one
+        priority tier)."""
+        direct_tables = []
+        join_tables = []
+        for field_table in tables:
+            if (not grain) or grain.issubset(self._get_table_fields(field_table)):
+                direct_tables.append(field_table)
+            else:
+                join_tables.append(field_table)
+
+        table_sets = []
+        for field_table in direct_tables:
+            table_set = TableSet(self, field_table, None, grain, set([field]))
+            if not self._table_set_meets_criteria_limits(table_set, criteria):
+                continue
+            table_sets.append(table_set)
+            dbg("full grain (%s) covered in %s" % (grain, field_table.fullname))
+            if stop_on_direct:
+                return table_sets
+
+        for field_table in join_tables:
+            joins = self.get_possible_joins(field_table, grain)
+            if not joins:
+                dbg("table %s can not join at grain %s" % (field_table.fullname, grain))
+                continue
+
+            dbg(
+                "adding %d possible join(s) to table %s"
+                % (len(joins), field_table.fullname)
+            )
+            matched_for_table = False
+            for join in joins:
+                table_set = TableSet(self, field_table, join, grain, set([field]))
+                if not self._table_set_meets_criteria_limits(table_set, criteria):
+                    continue
+                table_sets.append(table_set)
+                matched_for_table = True
+
+            if not matched_for_table:
+                # The shortest join failed criteria_limits on a joined table;
+                # fall back to checking alternative join candidates in ascending
+                # table-count order.
+                alt_joins = self.get_possible_joins(
+                    field_table, grain, return_all_candidates=True
+                )
+                for join in alt_joins or ():
+                    table_set = TableSet(self, field_table, join, grain, set([field]))
+                    if not self._table_set_meets_criteria_limits(table_set, criteria):
+                        continue
+                    table_sets.append(table_set)
+                    break
+
+        return table_sets
+
     def find_possible_table_sets(
-        self, ds_tables_with_field, field, grain, dimension_grain, criteria=None
+        self,
+        ds_tables_with_field,
+        field,
+        grain,
+        dimension_grain,
+        criteria=None,
+        stop_at_best_priority=False,
     ):
         """Find table sets that meet the grain
 
@@ -1156,41 +1473,51 @@ class DataSource(FieldManagerMixin, PrintMixin):
         * **criteria** - (*list, optional*) The normalized report criteria used
         to filter out candidate table sets that do not satisfy table-level
         `criteria_limits`.
+        * **stop_at_best_priority** - (*bool, optional*) If True, evaluate
+        tables by ascending priority tier and stop at the first tier with a
+        valid TableSet.
 
         **Returns:**
 
         (*list*) - A list of TableSets
 
         """
-        table_sets = []
+        eligible_tables = []
         for field_table in ds_tables_with_field:
             if not table_field_allows_grain(field_table, field, dimension_grain):
                 continue
-
-            if (not grain) or grain.issubset(get_table_fields(field_table)):
-                table_set = TableSet(self, field_table, None, grain, set([field]))
-                if not self._table_set_meets_criteria_limits(table_set, criteria):
-                    continue
-                table_sets.append(table_set)
-                dbg("full grain (%s) covered in %s" % (grain, field_table.fullname))
+            if getattr(field_table.zillion, "criteria_limits", None) and not criteria:
                 continue
+            eligible_tables.append(field_table)
 
-            joins = self.get_possible_joins(field_table, grain)
-            if not joins:
-                dbg("table %s can not join at grain %s" % (field_table.fullname, grain))
-                continue
+        if not eligible_tables:
+            return []
 
-            dbg(
-                "adding %d possible join(s) to table %s"
-                % (len(joins), field_table.fullname)
-            )
-            for join, covered_dims in joins.items():
-                table_set = TableSet(self, field_table, join, grain, set([field]))
-                if not self._table_set_meets_criteria_limits(table_set, criteria):
-                    continue
-                table_sets.append(table_set)
+        if stop_at_best_priority:
+            tiers = defaultdict(list)
+            for field_table in eligible_tables:
+                priority = field_table.zillion.priority
+                raiseif(
+                    priority is None,
+                    f"Expected priority on table {field_table.fullname}",
+                )
+                tiers[priority].append(field_table)
 
-        return table_sets
+            for priority in sorted(tiers.keys()):
+                tier_sets = self._table_sets_for_table_list(
+                    tiers[priority],
+                    field,
+                    grain,
+                    criteria=criteria,
+                    stop_on_direct=True,
+                )
+                if tier_sets:
+                    return tier_sets
+            return []
+
+        return self._table_sets_for_table_list(
+            eligible_tables, field, grain, criteria=criteria, stop_on_direct=False
+        )
 
     def _get_temporal_criteria_field_kind(self, column, field_name):
         """Return the supported temporal conversion type for a field on a column."""
@@ -1310,6 +1637,22 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 return True
             return False
 
+        if op == "not_in_half_open":
+            exact_match = _all_exact_values_match(
+                summary, lambda x: x < value[0] or x >= value[1]
+            )
+            if exact_match is not None:
+                return exact_match
+            upper = summary["upper"]
+            if upper and (
+                upper[0] < value[0] or (upper[0] == value[0] and not upper[1])
+            ):
+                return True
+            lower = summary["lower"]
+            if lower and lower[0] >= value[1]:
+                return True
+            return False
+
         return False
 
     def _criteria_limit_met(self, tables, limit, criteria):
@@ -1317,13 +1660,13 @@ class DataSource(FieldManagerMixin, PrintMixin):
         field_name, op, value = limit
         limit_columns = []
         for table in tables:
-            limit_column = _get_table_field_column_if_present(table, field_name)
+            limit_column = self._get_table_field_column_if_present(table, field_name)
             if limit_column is not None:
                 limit_columns.append(limit_column)
 
         candidate_limits = []
         if not limit_columns:
-            candidate_limits.append((None, [(op, value)]))
+            candidate_limits.append((None, None, [(op, value)]))
         else:
             for limit_column in limit_columns:
                 limit_kind = self._get_temporal_criteria_field_kind(
@@ -1334,9 +1677,9 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 else:
                     limit_clauses = [(op, value)]
                 if limit_clauses:
-                    candidate_limits.append((limit_column, limit_clauses))
+                    candidate_limits.append((limit_column, limit_kind, limit_clauses))
 
-        for limit_column, limit_clauses in candidate_limits:
+        for limit_column, limit_kind, limit_clauses in candidate_limits:
             request_clauses = []
             for req_field, req_op, req_value in criteria or []:
                 if limit_column is None:
@@ -1345,7 +1688,7 @@ class DataSource(FieldManagerMixin, PrintMixin):
                     request_clauses.append((req_op, req_value))
                     continue
 
-                req_column = _get_table_field_column_if_present(
+                req_column = self._get_table_field_column_if_present(
                     limit_column.table, req_field.name
                 )
                 if req_column is None:
@@ -1742,6 +2085,59 @@ class DataSource(FieldManagerMixin, PrintMixin):
             else:
                 raise ZillionException("Invalid table type: %s" % table.zillion.type)
 
+    def _rebuild_field_indexes(self):
+        """Pre-index table/column/field mappings and per-table reachable fields."""
+        table_fields = {}
+        table_field_columns = {}
+        field_to_columns = defaultdict(list)
+        field_to_tables = defaultdict(list)
+
+        for table in self.metadata.tables.values():
+            if not is_active(table):
+                continue
+            col_map = {}
+            for col in table.c:
+                if not is_active(col):
+                    continue
+                for field_name in col.zillion.get_field_names():
+                    if field_name not in col_map:
+                        col_map[field_name] = col
+                    field_to_columns[field_name].append(col)
+            table_fields[table.fullname] = frozenset(col_map.keys())
+            table_field_columns[table.fullname] = col_map
+            for field_name in col_map:
+                field_to_tables[field_name].append(table)
+
+        self._table_fields = table_fields
+        self._table_field_columns = table_field_columns
+        self._field_to_columns = dict(field_to_columns)
+        self._field_to_tables = dict(field_to_tables)
+
+        reachable_fields = {}
+        for table in self.metadata.tables.values():
+            if not is_active(table):
+                continue
+            start = table.fullname
+            visited = {start}
+            fields = set(table_fields.get(start, ()))
+            queue = deque()
+            for nbr in self._get_valid_first_hops(table):
+                if nbr not in visited:
+                    visited.add(nbr)
+                    fields |= table_fields.get(nbr, frozenset())
+                    queue.append(nbr)
+            while queue:
+                curr = queue.popleft()
+                for nbr in self._graph.successors(curr):
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        fields |= table_fields.get(nbr, frozenset())
+                        queue.append(nbr)
+            reachable_fields[start] = frozenset(fields)
+
+        self._reachable_fields = reachable_fields
+        self._join_cache = {}
+
     def _build_graph(self):
         """Build a directional graph representing the relationships between
         tables in the datasource"""
@@ -1762,6 +2158,8 @@ class DataSource(FieldManagerMixin, PrintMixin):
                     join_fields=neighbor.join_fields,
                 )
 
+        self._rebuild_field_indexes()
+
     def _invert_field_joins(self, field_joins):
         """Take a map of fields to relevant joins and invert it"""
         join_fields = defaultdict(set)
@@ -1774,19 +2172,30 @@ class DataSource(FieldManagerMixin, PrintMixin):
 
     def _populate_max_join_field_coverage(self, join_fields, grain):
         """Populate the relevant grain fields a join can cover"""
+        grain_set = set(grain)
         for join, covered_fields in join_fields.items():
-            for field in grain:
-                if field in covered_fields:
-                    continue
-                all_covered_fields = join.get_covered_fields()
-                if field in all_covered_fields:
-                    covered_fields.add(field)
+            if len(covered_fields) == len(grain_set):
+                continue
+            all_covered_fields = join.get_covered_fields()
+            covered_fields |= grain_set & all_covered_fields
 
     def _eliminate_redundant_joins(self, sorted_join_fields, main_table):
         """Eliminate joins that aren't providing unique fields or are just table
         supersets of other joins"""
         joins_to_delete = set()
-        for join, covered_fields in sorted_join_fields:
+        main_pk = main_table.zillion.primary_key
+        join_meta = [
+            (
+                join,
+                covered_fields,
+                set(join.table_names),
+                len(join) > 1
+                and self.get_table(join.table_names[1]).zillion.primary_key == main_pk,
+            )
+            for join, covered_fields in sorted_join_fields
+        ]
+
+        for join, covered_fields, join_tables, join_has_main_pk in join_meta:
             if join in joins_to_delete:
                 continue
 
@@ -1794,43 +2203,42 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 "Finding redundant joins for %s / %s"
                 % (join.table_names, covered_fields)
             )
-            for other_join, other_covered_fields in sorted_join_fields:
-                if join == other_join or join in joins_to_delete:
+            for (
+                other_join,
+                other_covered_fields,
+                other_tables,
+                other_has_main_pk,
+            ) in join_meta:
+                if join == other_join or other_join in joins_to_delete:
                     continue
 
-                is_superset = join.table_names.issubset(other_join.table_names)
-                has_unique_fields = other_covered_fields - covered_fields
-                if is_superset and not has_unique_fields:
+                if join_tables.issubset(other_tables) and not (
+                    other_covered_fields - covered_fields
+                ):
                     dbg(
                         "Removing redundant join %s / %s"
                         % (other_join.table_names, other_covered_fields),
                         indent=4,
                     )
                     joins_to_delete.add(other_join)
+                    continue
 
                 # If this join goes through a table that contains the PK of the
                 # main table, remove joins that cover the same grain but don't
                 # have that PK. This is assumed to lead to more efficient joins
                 # and match the intent of the schema.
                 if (
-                    other_covered_fields == covered_fields
-                    and len(join) > 1
+                    join_has_main_pk
+                    and not other_has_main_pk
+                    and other_covered_fields == covered_fields
                     and len(other_join) > 1
                 ):
-                    main_pk = main_table.zillion.primary_key
-                    join_table_two_pk = self.get_table(
-                        join.table_names[1]
-                    ).zillion.primary_key
-                    other_table_two_pk = self.get_table(
-                        other_join.table_names[1]
-                    ).zillion.primary_key
-                    if join_table_two_pk == main_pk and other_table_two_pk != main_pk:
-                        dbg(
-                            "Removing redundant join %s / %s"
-                            % (other_join.table_names, other_covered_fields),
-                            indent=4,
-                        )
-                        joins_to_delete.add(other_join)
+                    dbg(
+                        "Removing redundant join %s / %s"
+                        % (other_join.table_names, other_covered_fields),
+                        indent=4,
+                    )
+                    joins_to_delete.add(other_join)
 
         dbg(f"Removing {len(joins_to_delete)} redundant joins")
         sorted_join_fields = [
@@ -1840,85 +2248,207 @@ class DataSource(FieldManagerMixin, PrintMixin):
         ]
         return sorted_join_fields
 
-    def _find_join_combinations(self, sorted_join_fields, grain):
-        """Find candidate joins that cover the entire grain"""
-        candidates = []
-        required_joins = []
-        optional_joins = []
+    def _find_join_combinations(
+        self, sorted_join_fields, grain, return_all_candidates=False
+    ):
+        """Find candidate join combinations that cover the entire grain using
+        bitmask fixed-point reduction and branch-and-bound set cover."""
+        grain_list = list(grain)
+        if not grain_list:
+            return []
+
+        dim_bits = {dim: 1 << i for i, dim in enumerate(grain_list)}
+        full_dim_mask = (1 << len(grain_list)) - 1
+
+        table_bits = {}
+        dim_masks = []
+        tbl_masks = []
+        for join, covered_fields in sorted_join_fields:
+            d_mask = 0
+            for dim in covered_fields:
+                bit = dim_bits.get(dim)
+                if bit:
+                    d_mask |= bit
+            t_mask = 0
+            for tname in join.table_names:
+                t_bit = table_bits.get(tname)
+                if t_bit is None:
+                    t_bit = 1 << len(table_bits)
+                    table_bits[tname] = t_bit
+                t_mask |= t_bit
+            dim_masks.append(d_mask)
+            tbl_masks.append(t_mask)
+
         max_joins = zillion_config.get("DATASOURCE_MAX_JOINS", None)
         max_candidates = zillion_config.get("DATASOURCE_MAX_JOIN_CANDIDATES", None)
 
-        # First find joins that provide unique components of the grain
-        # as they will be required. Do this by looking at the covered fields
-        # of the join to see if any are unique among all joins.
-        for join, covered_fields in sorted_join_fields:
-            unique_covered = covered_fields.copy()
-            for other_join, other_covered_fields in sorted_join_fields:
-                if join == other_join:
-                    continue
-                unique_covered -= other_covered_fields
-            if unique_covered:
-                required_joins.append((join, covered_fields))
-            else:
-                optional_joins.append((join, covered_fields))
+        required_indices = []
+        covered_mask = 0
+        req_tbl_mask = 0
+        active = list(range(len(sorted_join_fields)))
 
-        dbg(f"{len(sorted_join_fields)} total joins, {len(required_joins)} required")
-        optional_powerset = powerset(optional_joins, max_combo_len=max_joins)
+        # Fixed-point reduction: peel off uniquely required joins and drop
+        # dominated/redundant options before branching.
+        changed = True
+        while changed and covered_mask != full_dim_mask:
+            changed = False
+            uncovered_mask = full_dim_mask & ~covered_mask
+            active = [idx for idx in active if dim_masks[idx] & uncovered_mask]
 
-        for i, optional_join_combo in enumerate(optional_powerset):
-            join_combo = list(optional_join_combo) + required_joins
-
-            if not join_combo:
-                continue
-
-            if i > 0 and i % 10000 == 0:
-                warn(f"{i} join combos and counting, {len(candidates)} candidates...")
-
-            covered = set()
-            has_subsets = False
-            for join, covered_dims in join_combo:
-                covered |= covered_dims
-                # If any of the other joins are a subset of this join we
-                # ignore it. The powerset has every combination so it will
-                # eventually hit the case where there are only distinct joins.
-                for other_join, _ in join_combo:
-                    if join == other_join:
+            # Drop dominated joins when only seeking the optimal solution
+            if not return_all_candidates and len(active) > 1:
+                dominated = set()
+                for pos, idx in enumerate(active):
+                    if idx in dominated:
                         continue
-                    if other_join.table_names.issubset(join.table_names):
-                        has_subsets = True
+                    rem_i = dim_masks[idx] & uncovered_mask
+                    t_i = tbl_masks[idx]
+                    for other_pos, other in enumerate(active):
+                        if idx == other or other in dominated:
+                            continue
+                        rem_o = dim_masks[other] & uncovered_mask
+                        t_o = tbl_masks[other]
+                        if (t_i & t_o) == t_i and (rem_o & ~rem_i) == 0:
+                            if t_i != t_o or rem_i != rem_o or pos < other_pos:
+                                dominated.add(other)
+                if dominated:
+                    active = [idx for idx in active if idx not in dominated]
+                    changed = True
+
+            # Check each uncovered dimension for unique coverage
+            rem = uncovered_mask
+            while rem:
+                bit = rem & -rem
+                rem ^= bit
+                covering = [idx for idx in active if dim_masks[idx] & bit]
+                if not covering:
+                    return []
+                if len(covering) == 1:
+                    req_idx = covering[0]
+                    required_indices.append(req_idx)
+                    covered_mask |= dim_masks[req_idx]
+                    req_tbl_mask |= tbl_masks[req_idx]
+                    active.remove(req_idx)
+                    changed = True
+                    break
+
+        # Drop any required join whose tables are a subset of another required join
+        if len(required_indices) > 1:
+            filtered_required = []
+            for pos, idx in enumerate(required_indices):
+                t_i = tbl_masks[idx]
+                is_sub = any(
+                    other_pos != pos and (t_i & tbl_masks[other]) == t_i
+                    for other_pos, other in enumerate(required_indices)
+                )
+                if not is_sub:
+                    filtered_required.append(idx)
+            required_indices = filtered_required
+
+        dbg(f"{len(sorted_join_fields)} total joins, {len(required_indices)} required")
+
+        if covered_mask == full_dim_mask:
+            return [[sorted_join_fields[idx] for idx in required_indices]]
+
+        uncovered_bits = []
+        rem = full_dim_mask & ~covered_mask
+        while rem:
+            bit = rem & -rem
+            rem ^= bit
+            uncovered_bits.append(bit)
+
+        dim_to_active = {
+            bit: [idx for idx in active if dim_masks[idx] & bit]
+            for bit in uncovered_bits
+        }
+
+        best_table_count = float("inf")
+        best_combo = None
+        all_combos = []
+        seen_combo_keys = set()
+
+        def search(chosen, cur_dim_mask, cur_tbl_mask, depth):
+            nonlocal best_table_count, best_combo
+
+            if cur_dim_mask == full_dim_mask:
+                t_count = cur_tbl_mask.bit_count()
+                if not return_all_candidates:
+                    if t_count < best_table_count:
+                        best_table_count = t_count
+                        best_combo = list(chosen)
+                else:
+                    combo_key = frozenset(chosen)
+                    if combo_key not in seen_combo_keys:
+                        seen_combo_keys.add(combo_key)
+                        all_combos.append((t_count, list(chosen)))
+                return
+
+            if max_joins is not None and depth >= max_joins:
+                return
+
+            if return_all_candidates and max_candidates and len(all_combos) >= max_candidates:
+                return
+
+            if not return_all_candidates and cur_tbl_mask.bit_count() >= best_table_count:
+                return
+
+            # Minimum Remaining Values (MRV): pick uncovered dimension with fewest options
+            rem_mask = full_dim_mask & ~cur_dim_mask
+            best_bit = None
+            best_options = None
+            while rem_mask:
+                bit = rem_mask & -rem_mask
+                rem_mask ^= bit
+                opts = dim_to_active[bit]
+                if best_options is None or len(opts) < len(best_options):
+                    best_bit = bit
+                    best_options = opts
+                    if len(opts) <= 1:
                         break
-                if has_subsets:
-                    break
 
-            if has_subsets:
-                continue
+            ordered_opts = sorted(
+                best_options,
+                key=lambda idx: (
+                    (cur_tbl_mask | tbl_masks[idx]).bit_count(),
+                    -(dim_masks[idx] & ~cur_dim_mask).bit_count(),
+                ),
+            )
 
-            if len(covered) != len(grain):
-                # dbg(f"does not cover grain: {covered} / {grain}")
-                continue
+            for idx in ordered_opts:
+                t_idx = tbl_masks[idx]
+                next_tbl_mask = cur_tbl_mask | t_idx
+                if (
+                    not return_all_candidates
+                    and next_tbl_mask.bit_count() >= best_table_count
+                ):
+                    continue
+                if any(
+                    (tbl_masks[c] & t_idx) == tbl_masks[c]
+                    or (t_idx & tbl_masks[c]) == t_idx
+                    for c in chosen
+                ):
+                    continue
+                chosen.append(idx)
+                search(chosen, cur_dim_mask | dim_masks[idx], next_tbl_mask, depth + 1)
+                chosen.pop()
+                if (
+                    return_all_candidates
+                    and max_candidates
+                    and len(all_combos) >= max_candidates
+                ):
+                    return
 
-            # This combination of joins covers the entire grain. Add it as
-            # a candidate if there isn't an existing candidate that is a
-            # subset of these joins
-            skip = False
-            joins = {x[0] for x in join_combo}
-            for other_join_combo in candidates:
-                other_joins = {x[0] for x in other_join_combo}
-                if other_joins.issubset(joins):
-                    skip = True
-                    break
+        search(list(required_indices), covered_mask, req_tbl_mask, 0)
 
-            if skip:
-                # dbg("Skipping subset join list combination")
-                continue
+        if not return_all_candidates:
+            if best_combo is None:
+                return []
+            return [[sorted_join_fields[idx] for idx in best_combo]]
 
-            # dbg("Adding join combo")
-            candidates.append(join_combo)
-            if max_candidates and len(candidates) >= max_candidates:
-                warn(f"Hit max join candidates, returning {len(candidates)}")
-                break
-
-        return candidates
+        all_combos.sort(key=lambda item: item[0])
+        return [
+            [sorted_join_fields[idx] for idx in combo] for _, combo in all_combos
+        ]
 
     def _combine_orthogonal_joins(self, candidates):
         """Combine any joins that orthogonally stem from a common table.
@@ -1951,7 +2481,7 @@ class DataSource(FieldManagerMixin, PrintMixin):
 
         return result
 
-    def _choose_best_join_combination(self, candidates):
+    def _choose_best_join_combination(self, candidates, full_grain=None):
         """Choose the best join combination from the candidates. Currently
         "best" is just defined as the candidate with the fewest tables."""
         ordered = sorted(
@@ -1960,14 +2490,23 @@ class DataSource(FieldManagerMixin, PrintMixin):
         chosen = ordered[0]
         join_fields = {}
         for join, covered_fields in chosen:
-            join_fields[join] = covered_fields
-            dbg(f"join {join.table_names} covers {covered_fields}")
-            join.add_fields(covered_fields)
+            final_fields = set(full_grain) if full_grain is not None else set(covered_fields)
+            join_fields[join] = final_fields
+            dbg(f"join {join.table_names} covers {final_fields}")
+            join.add_fields(final_fields)
         return join_fields
 
-    def _consolidate_field_joins(self, table, grain, field_joins):
+    def _consolidate_field_joins(
+        self,
+        table,
+        grain,
+        field_joins,
+        full_grain=None,
+        return_all_candidates=False,
+    ):
         """This takes a mapping of fields to joins that satisfy each field and
         returns a minimized map of joins to fields satisfied by that join."""
+        target_fields = set(full_grain) if full_grain is not None else set(grain)
 
         # Some preliminary shuffling of the inputs to support later logic
         join_fields = self._invert_field_joins(field_joins)
@@ -1978,59 +2517,116 @@ class DataSource(FieldManagerMixin, PrintMixin):
             join_fields.items(), key=lambda kv: (len(kv[1]), -len(kv[0])), reverse=True
         )
 
-        if len(sorted_join_fields[0][1]) == len(grain):
+        if not return_all_candidates and len(sorted_join_fields[0][1]) == len(grain):
             # Single join covers entire grain. It should be ~optimal based on sorting.
             join = sorted_join_fields[0][0]
-            covered_fields = sorted_join_fields[0][1]
-            join.add_fields(covered_fields)
-            return {join: covered_fields}
+            join.add_fields(target_fields)
+            return {join: target_fields}
+
+        if return_all_candidates:
+            single_full = [
+                [(join, covered)]
+                for join, covered in sorted_join_fields
+                if len(covered) == len(grain)
+            ]
+            remaining = [
+                (join, covered)
+                for join, covered in sorted_join_fields
+                if len(covered) < len(grain)
+            ]
+            combos = list(single_full)
+            if remaining:
+                combos.extend(
+                    self._find_join_combinations(
+                        remaining, grain, return_all_candidates=True
+                    )
+                )
+            if not combos:
+                return {}
+            combos.sort(key=lambda c: len(iter_or([y[0].table_names for y in c])))
+            combined = self._combine_orthogonal_joins(combos)
+            result = {}
+            for combo in combined:
+                for join, _ in combo:
+                    if join not in result:
+                        join.add_fields(target_fields)
+                        result[join] = set(target_fields)
+            return result
 
         sorted_join_fields = self._eliminate_redundant_joins(sorted_join_fields, table)
         candidates = self._find_join_combinations(sorted_join_fields, grain)
+        if not candidates:
+            return {}
         candidates = self._combine_orthogonal_joins(candidates)
-        join_fields = self._choose_best_join_combination(candidates)
+        join_fields = self._choose_best_join_combination(
+            candidates, full_grain=target_fields
+        )
         return join_fields
 
-    def _find_joins_to_dimension(self, table, dimension):
-        """Find joins to a dimension from a table"""
+    def _find_joins_to_dimension(
+        self, table, dimension, active_nodes=None, valid_first_hops=None
+    ):
+        """Find pruned simple join paths from `table` to `dimension`. Stops
+        expanding any branch as soon as a table providing `dimension` is
+        reached, and enforces `incomplete_dimensions` on step 0."""
         joins = []
 
         dim_columns = self.get_columns_with_field(dimension)
         dim_column_table_map = {c.table.fullname: c for c in dim_columns}
+        if not dim_column_table_map:
+            return joins
 
-        for column in dim_columns:
-            if column.table == table:
-                paths = [[table.fullname]]
-            else:
-                paths = nx.all_simple_paths(
-                    self._graph, table.fullname, column.table.fullname
+        start = table.fullname
+        if start in dim_column_table_map:
+            joins.append(
+                join_from_path(
+                    self, [start], field_map={dimension: dim_column_table_map[start]}
                 )
+            )
+            return joins
 
-            if not paths:
-                continue
+        if valid_first_hops is None:
+            valid_first_hops = self._get_valid_first_hops(table)
 
-            for path in paths:
-                # For each path, if this dim can be found earlier in the path then
-                # reference it in the earlier (child) table
-                field_map = None
-                for table_name in path:
-                    if table_name in dim_column_table_map:
-                        field_map = {dimension: dim_column_table_map[table_name]}
-                        break
+        first_hops = [
+            nbr
+            for nbr in valid_first_hops
+            if active_nodes is None or nbr in active_nodes
+        ]
+        if not first_hops:
+            return joins
 
-                raiseifnot(
-                    field_map, "Could not map dimension %s to column" % dimension
+        path = [start]
+        visited = {start}
+
+        def dfs(curr):
+            if curr in dim_column_table_map:
+                joins.append(
+                    join_from_path(
+                        self,
+                        list(path),
+                        field_map={dimension: dim_column_table_map[curr]},
+                    )
                 )
-                join = join_from_path(self, path, field_map=field_map)
-                if table.zillion.incomplete_dimensions:
-                    join_fields = join.join_fields_for_table(table.fullname)
-                    if set(table.zillion.incomplete_dimensions) & join_fields:
-                        dbg(
-                            "Skipping table %s join due to incomplete dimensions"
-                            % table.fullname
-                        )
-                        continue
-                joins.append(join)
+                return
+
+            for nbr in self._graph.successors(curr):
+                if nbr in visited:
+                    continue
+                if active_nodes is not None and nbr not in active_nodes:
+                    continue
+                visited.add(nbr)
+                path.append(nbr)
+                dfs(nbr)
+                path.pop()
+                visited.remove(nbr)
+
+        for nbr in first_hops:
+            visited.add(nbr)
+            path.append(nbr)
+            dfs(nbr)
+            path.pop()
+            visited.remove(nbr)
 
         dbg("Found joins to dim %s for table %s:" % (dimension, table.fullname))
         dbg(joins)
@@ -2102,7 +2698,8 @@ class DataSource(FieldManagerMixin, PrintMixin):
         (*DataSource*) - A DataSource created from the datatables and config
 
         """
-        config = config or dict(tables={})
+        config = dict(config) if config else {}
+        config["tables"] = dict(config.get("tables", {}))
         ds_name = cls._check_or_create_name(name)
 
         if config.get("connect", None):
@@ -2272,7 +2869,7 @@ class AdHocDataTable(PrintMixin):
                 if_exists=if_exists,
                 drop_dupes=drop_dupes,
                 convert_types=convert_types,
-                primary_key=primary_key,
+                primary_key=primary_key or [],
                 use_full_column_names=use_full_column_names,
             )
         )
@@ -2298,21 +2895,21 @@ class AdHocDataTable(PrintMixin):
 
     def table_exists(self, engine):
         """Determine if this table exists"""
-        return engine.has_table(self.name)
+        return _engine_has_table(engine, self.name, schema=self.schema)
 
     def to_sql(self, engine, method="multi", chunksize=int(1e3)):
-        """Use pandas to push the adhoc table data to a SQL database.
+        """Push the adhoc table data to a SQL database.
 
         **Parameters:**
 
         * **engine** - (*SQLAlchemy connection engine*) The engine used to
         connect to the database
-        * **method** - (*str, optional*) Passed through to pandas
-        * **chunksize** - (*int, optional*) Passed through to pandas
+        * **method** - (*str, optional*) Kept for API compatibility
+        * **chunksize** - (*int, optional*) Number of rows per executemany batch
 
         """
         if_exists = self.if_exists
-        if sa.inspect(engine).has_table(self.name, schema=self.schema):
+        if _engine_has_table(engine, self.name, schema=self.schema):
             if if_exists == IfExistsModes.FAIL:
                 raise ValueError(f"Table {self.fullname} already exists.")
             if if_exists == IfExistsModes.IGNORE:
@@ -2334,12 +2931,15 @@ class AdHocDataTable(PrintMixin):
 
         if (not df.empty) and self.drop_dupes:
             orig_len = len(df)
-            df = df[~df.reset_index().duplicated(subset=self.primary_key).values]
+            dedupe_subset = self.primary_key_columns or None
+            df = df[~df.reset_index().duplicated(subset=dedupe_subset).values]
             if len(df) != orig_len:
                 warn(
                     "DataFrame size dropped from %s to %s due to duplicates"
                     % (orig_len, len(df))
                 )
+
+        has_named_index = any(name is not None for name in df.index.names)
 
         columns = []
         # Handle columns from DataFrame
@@ -2351,8 +2951,12 @@ class AdHocDataTable(PrintMixin):
             )
             columns.append(sa.Column(c, type_string_to_sa_type(col_type)))
         # Handle index columns
-        if df.index.names[0] is not None:
+        index_col_names = []
+        if has_named_index:
             for name, series in df.index.to_frame().items():
+                if name is None:
+                    continue
+                index_col_names.append(name)
                 col_type = (
                     self.convert_types.get(name)
                     if self.convert_types and name in self.convert_types
@@ -2361,11 +2965,15 @@ class AdHocDataTable(PrintMixin):
                 columns.append(sa.Column(name, type_string_to_sa_type(col_type)))
 
         meta = sa.MetaData(bind=engine)
+        table_args = list(columns)
+        if index_col_names:
+            table_args.append(
+                sa.PrimaryKeyConstraint(*index_col_names, name=f"pk_{self.name}")
+            )
         table = sa.Table(
             self.name,
             meta,
-            *columns,
-            sa.PrimaryKeyConstraint(*df.index.names, name=f"pk_{self.name}"),
+            *table_args,
             schema=self.schema,
         )
 
@@ -2383,33 +2991,37 @@ class AdHocDataTable(PrintMixin):
             else:
                 col_quote = lambda x: f'"{x}"'  # noqa: E731
 
-            cols = ",".join([col_quote(c) for c in df.columns])
-            ix_cols = ",".join([col_quote(i) for i in df.index.names if i is not None])
-            if ix_cols and cols:
-                cols = f"{ix_cols},{cols}"
-            elif ix_cols:
-                cols = f"{ix_cols}"
-            elif not cols:
+            if has_named_index:
+                insert_df = df.reset_index()
+                insert_col_names = list(index_col_names) + list(df.columns)
+                insert_df = insert_df[insert_col_names]
+            else:
+                insert_df = df
+                insert_col_names = list(df.columns)
+
+            if not insert_col_names:
                 raise ValueError("No columns found for SQL insert.")
 
+            cols = ",".join(col_quote(c) for c in insert_col_names)
+
             # Determine placeholder style based on dialect
-            dialect_name = engine.dialect.name
             if dialect_name == "sqlite":
                 placeholder = "?"
             else:
                 placeholder = "%s"
-            placeholders = ",".join(
-                [placeholder] * (len(df.columns) + len(df.index.names))
-            )
+            placeholders = ",".join([placeholder] * len(insert_col_names))
 
             sql = f"INSERT INTO {self.fullname} ({cols}) VALUES ({placeholders})"
 
-            data = [
-                tuple(row)
-                for row in df.reset_index().itertuples(index=False, name=None)
-            ]
-
-            cursor.executemany(sql, data)
+            batch_size = chunksize if chunksize and chunksize > 0 else len(insert_df) or 1
+            batch = []
+            for row in insert_df.itertuples(index=False, name=None):
+                batch.append(tuple(row))
+                if len(batch) >= batch_size:
+                    cursor.executemany(sql, batch)
+                    batch = []
+            if batch:
+                cursor.executemany(sql, batch)
             raw_connection.commit()
 
 
@@ -2488,7 +3100,8 @@ class GoogleSheetsDataTable(AdHocDataTable):
     """AdHocDataTable from a google sheet. Parsed as a CSVDataTable."""
 
     def get_dataframe(self):
-        parsed = urlparse(self.data)
+        url = self.data
+        parsed = urlparse(url)
         params = parse_qs(parsed.query)
         if params.get("format", None) == ["csv"]:
             pass

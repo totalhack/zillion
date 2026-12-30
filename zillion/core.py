@@ -402,6 +402,59 @@ def dictmerge(x, y, path=None, overwrite=False, extend=False):
     return x
 
 
+_ENV_BOOL_CONFIG_KEYS = {
+    "DEBUG",
+    "DATASOURCE_QUERY_ANALYZE_PREFIX",
+}
+_ENV_INT_CONFIG_KEYS = {
+    "LOAD_TABLE_CHUNK_SIZE",
+    "AGENT_MAX_REPORTS",
+    "DATASOURCE_QUERY_WORKERS",
+    "DATASOURCE_MAX_JOIN_CANDIDATES",
+    "DATASOURCE_MAX_JOINS",
+    "DB_ENGINE_POOL_SIZE",
+    "DB_ENGINE_MAX_OVERFLOW",
+}
+_ENV_FLOAT_CONFIG_KEYS = {
+    "DATASOURCE_QUERY_TIMEOUT",
+}
+_ENV_NULLABLE_CONFIG_KEYS = {
+    "OPENAI_API_KEY",
+    "AGENT_BASE_PROMPT_FILE",
+    "AGENT_CUSTOM_RULES_FILE",
+    "DATASOURCE_QUERY_TIMEOUT",
+    "DATASOURCE_QUERY_WORKERS",
+    "DATASOURCE_MAX_JOIN_CANDIDATES",
+    "DATASOURCE_MAX_JOINS",
+}
+
+
+def _strip_zillion_prefix(key):
+    if key.startswith("ZILLION_"):
+        return key[len("ZILLION_") :]
+    return key
+
+
+def _coerce_env_config_value(key, value):
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if key in _ENV_NULLABLE_CONFIG_KEYS and stripped.lower() in ("", "none", "null"):
+        return None
+    if key in _ENV_BOOL_CONFIG_KEYS:
+        lower = stripped.lower()
+        if lower in ("true", "1", "yes", "on"):
+            return True
+        if lower in ("false", "0", "no", "off", ""):
+            return False
+        raise ValueError(f"Invalid boolean value for ZILLION_{key}: {value!r}")
+    if key in _ENV_INT_CONFIG_KEYS:
+        return int(stripped)
+    if key in _ENV_FLOAT_CONFIG_KEYS:
+        return float(stripped)
+    return value
+
+
 def load_zillion_config():
     """If the ZILLION_CONFIG environment variable is defined, read the YAML
     config from this file. Environment variable substitution is supported
@@ -417,12 +470,12 @@ def load_zillion_config():
     zillion_config_fname = os.environ.get("ZILLION_CONFIG", None)
     if zillion_config_fname:
         # Load with support for filling in env var values
-        config = load_yaml(zillion_config_fname)
+        config = load_yaml(zillion_config_fname) or {}
         for k, v in config.copy().items():
             # Hack: some older config items had ZILLION prefixed. As a workaround
             # we now always remove that prefix and map to the key without the prefix.
             if k.startswith("ZILLION_"):
-                config[k.replace("ZILLION_", "")] = v
+                config[_strip_zillion_prefix(k)] = v
                 del config[k]
     else:
         # Check if dev_config.yml exists in the current or parent directory
@@ -435,7 +488,7 @@ def load_zillion_config():
 
         if dev_config_path:
             print(f"No ZILLION_CONFIG specified, using {dev_config_path}")
-            config = load_yaml(dev_config_path)
+            config = load_yaml(dev_config_path) or {}
         else:
             print("No ZILLION_CONFIG specified, using default settings")
             config = dict(
@@ -461,7 +514,8 @@ def load_zillion_config():
 
     for k, v in os.environ.items():
         if k.startswith("ZILLION_"):
-            config[k.replace("ZILLION_", "")] = v
+            stripped_key = _strip_zillion_prefix(k)
+            config[stripped_key] = _coerce_env_config_value(stripped_key, v)
 
     if isinstance(config.get("DATASOURCE_CONTEXTS", None), str):
         config["DATASOURCE_CONTEXTS"] = load_json_or_yaml_from_str(

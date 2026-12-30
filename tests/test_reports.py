@@ -2461,3 +2461,707 @@ def test_table_name_sql_injection(config):
 
     with pytest.raises(DisallowedSQLException):
         Warehouse(config=config)
+
+
+def test_report_criteria_not_equal_list_excludes_all_values(wh):
+    result = wh.execute(
+        metrics=["revenue"],
+        dimensions=["partner_name"],
+        criteria=[("partner_name", "!=", ["Partner A", "Partner B"])],
+    )
+    assert result.df.index.tolist() == ["Partner C"]
+
+
+def test_report_date_conversion_not_equal_and_not_between_fractional_seconds(tmp_path):
+    db_path = tmp_path / "frac_dates.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, created_at DATETIME, val INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (1, '2020-04-30 23:59:59.500', 10)"
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (2, '2020-05-01 00:00:00.000', 25)"
+        )
+
+    wh = Warehouse(
+        config={
+            "datasources": {
+                "ev": {
+                    "connect": f"sqlite:///{db_path}",
+                    "tables": {
+                        "main.events": {
+                            "type": TableTypes.METRIC,
+                            "create_fields": True,
+                            "primary_key": ["id"],
+                            "columns": {
+                                "id": {"fields": ["id"]},
+                                "created_at": {
+                                    "fields": ["created_at"],
+                                    "allow_type_conversions": True,
+                                },
+                                "val": {"fields": ["val"]},
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    )
+
+    res_neq = wh.execute(
+        metrics=["val"],
+        dimensions=["date"],
+        criteria=[("date", "!=", "2020-04-30")],
+    )
+    assert res_neq.df.index.tolist() == ["2020-05-01"]
+    assert res_neq.df.loc["2020-05-01", "val"] == 25
+
+    res_nb = wh.execute(
+        metrics=["val"],
+        dimensions=["date"],
+        criteria=[("date", "not between", ["2020-04-29", "2020-04-30"])],
+    )
+    assert res_nb.df.index.tolist() == ["2020-05-01"]
+    assert res_nb.df.loc["2020-05-01", "val"] == 25
+
+    # Temporal criteria_limits must also respect fractional seconds
+    ds = wh.get_datasource("ev")
+    tbl = ds.get_table("main.events")
+    dt_field = wh.get_dimension("datetime")
+    assert (
+        ds._criteria_limit_met(
+            [tbl],
+            ["date", "!=", "2020-04-30"],
+            [(dt_field, ">=", "2020-04-30 23:59:59.500")],
+        )
+        is False
+    )
+    assert (
+        ds._criteria_limit_met(
+            [tbl],
+            ["date", "!=", "2020-04-30"],
+            [(dt_field, ">=", "2020-05-01 00:00:00")],
+        )
+        is True
+    )
+
+
+def test_report_criteria_limits_multi_table_preserves_limit_kind(tmp_path):
+    db_path = tmp_path / "multi_kind.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE t_fact (id INTEGER PRIMARY KEY, d_id INTEGER, created_at DATETIME, m INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE t_dim (d_id INTEGER PRIMARY KEY, plain_date TEXT)"
+        )
+
+    wh = Warehouse(
+        config={
+            "datasources": {
+                "mk": {
+                    "connect": f"sqlite:///{db_path}",
+                    "tables": {
+                        "main.t_fact": {
+                            "type": TableTypes.METRIC,
+                            "create_fields": True,
+                            "primary_key": ["id"],
+                            "columns": {
+                                "id": {"fields": ["id"]},
+                                "d_id": {"fields": ["d_id"]},
+                                "created_at": {
+                                    "fields": ["created_at"],
+                                    "allow_type_conversions": True,
+                                },
+                                "m": {"fields": ["m"]},
+                            },
+                        },
+                        "main.t_dim": {
+                            "type": TableTypes.DIMENSION,
+                            "create_fields": True,
+                            "primary_key": ["d_id"],
+                            "columns": {
+                                "d_id": {"fields": ["d_id"]},
+                                "plain_date": {
+                                    "fields": ["date"],
+                                    "allow_type_conversions": False,
+                                },
+                            },
+                        },
+                    },
+                }
+            }
+        }
+    )
+    ds = wh.get_datasource("mk")
+    t_fact = ds.get_table("main.t_fact")
+    t_dim = ds.get_table("main.t_dim")
+    hour_field = wh.get_dimension("hour")
+
+    # Even when t_dim (non-conversion date column) comes after t_fact (conversion
+    # date column), t_fact's limit_kind='date' must be preserved!
+    assert (
+        ds._criteria_limit_met(
+            [t_fact, t_dim],
+            ["date", ">=", "2020-04-30"],
+            [(hour_field, ">=", "2020-04-30 12:00:00")],
+        )
+        is True
+    )
+
+
+def test_report_wavg_null_masking_and_zero_weight_and_vectorized_rollup(wh):
+    import numpy as np
+
+    cr = report_module.DirectCombinedResult(wh, [], [])
+
+    # NULL metric row's weight must NOT inflate denominator
+    d = pd.Series([10.0, np.nan], name="rate")
+    w = pd.Series([100.0, 100.0], name="weight")
+    assert cr._wavg(d, w) == 10.0
+
+    # Zero total weight must trigger warning + simple mean fallback (never silent NaN)
+    d_zero = pd.Series([10.0, 20.0], name="rate")
+    w_zero = pd.Series([0.0, 0.0], name="weight")
+    assert cr._wavg(d_zero, w_zero) == 15.0
+    assert any("ZeroDivisionError" in msg for msg in cr.warnings)
+
+    with pytest.raises(ZeroDivisionError):
+        cr._wavg(d_zero, w_zero, raise_on_zero_div_error=True)
+
+    # Vectorized multi-level rollup matches _wavg on NULLs and zero-weight groups
+    idx = pd.MultiIndex.from_tuples(
+        [("g1", "a"), ("g1", "b"), ("g2", "a"), ("g2", "b")],
+        names=["grp", "sub"],
+    )
+    df = pd.DataFrame(
+        {"rate": [10.0, np.nan, 4.0, 8.0], "weight": [100.0, 100.0, 0.0, 0.0]},
+        index=idx,
+    )
+    dims = OrderedDict([("grp", None), ("sub", None)])
+    rolled = cr._get_multi_rollup_df(
+        df.copy(),
+        rollup=1,
+        dimensions=dims,
+        aggrs={"rate": "mean", "weight": "sum"},
+        wavgs=[("rate", "weight")],
+    )
+    assert rolled.loc[("g1", ROLLUP_INDEX_LABEL), "rate"] == 10.0
+    assert rolled.loc[("g2", ROLLUP_INDEX_LABEL), "rate"] == 6.0
+
+
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        ("(`sample`.`facts`.`created_at` between '2026-01-01' and '2026-01-31')", True),
+        ("created_at not between '2026-01-01' and '2026-01-31'", False),
+        ("created_at >= '2026-01-01' and (status = 'a' or status = 'b')", True),
+        ("created_at >= '2026-01-01' and not (status = 'deleted')", True),
+        ("(created_at >= '2026-01-01' or status = 'vip')", False),
+        ("not (created_at >= '2026-01-01' and status = 'a')", False),
+    ],
+)
+def test_query_prefix_date_range_scan_between_and_unrelated_or_not(condition, expected):
+    table = {
+        "access_type": "range",
+        "used_key_parts": ["created_at"],
+        "attached_condition": condition,
+    }
+    assert report_module.DataSourceQuery._has_date_range_scan(table) is expected
+
+
+def test_row_filter_quotes_and_injection_safety(tmp_path):
+    db_path = tmp_path / "quotes.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, acct_name TEXT, amt INTEGER)"
+        )
+        conn.execute("INSERT INTO accounts VALUES (1, \"O'Reilly\", 50)")
+        conn.execute("INSERT INTO accounts VALUES (2, 'Acme', 20)")
+
+    wh = Warehouse(
+        config={
+            "datasources": {
+                "q": {
+                    "connect": f"sqlite:///{db_path}",
+                    "tables": {
+                        "main.accounts": {
+                            "type": TableTypes.METRIC,
+                            "create_fields": True,
+                            "primary_key": ["id"],
+                            "columns": {
+                                "id": {"fields": ["id"]},
+                                "acct_name": {"fields": ["acct_name"]},
+                                "amt": {"fields": ["amt"]},
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    )
+
+    res = wh.execute(
+        metrics=["amt"],
+        dimensions=["acct_name"],
+        row_filters=[("acct_name", "=", "O'Reilly")],
+    )
+    assert res.df.index.tolist() == ["O'Reilly"]
+
+    # Attempted pandas query injection must match 0 rows, not bypass the filter
+    res_inj = wh.execute(
+        metrics=["amt"],
+        dimensions=["acct_name"],
+        row_filters=[("acct_name", "=", "Acme' or 1 == 1 or 'a' == 'a")],
+    )
+    assert res_inj.df.empty
+
+
+def test_combined_result_row_hash_normalization_and_collision_safety(wh):
+    import decimal
+
+    cr = report_module.DirectCombinedResult(wh, [], ["d1", "d2"])
+    assert cr._get_row_hash([1, "x"]) == cr._get_row_hash([1.0, "x"])
+    assert cr._get_row_hash([1, "x"]) == cr._get_row_hash([decimal.Decimal("1.00"), "x"])
+    assert cr._get_row_hash([None, "x"]) != cr._get_row_hash(["None", "x"])
+    assert cr._get_row_hash(["a|b", "c"]) != cr._get_row_hash(["a", "b|c"])
+
+
+def test_report_df_display_does_not_mutate_df_index_names(wh):
+    result = wh.execute(
+        metrics=["revenue"],
+        dimensions=["partner_name", "campaign_name"],
+        rollup=None,
+    )
+    assert list(result.df.index.names) == ["partner_name", "campaign_name"]
+    display = result.df_display
+    assert list(display.index.names) == ["Partner Name", "Campaign Name"]
+    assert list(result.df.index.names) == ["partner_name", "campaign_name"]
+
+
+def test_report_subreport_depth_limit_and_no_dims(saved_wh):
+    # Metrics-only subreport must raise ReportException, not TypeError
+    with pytest.raises(ReportException, match="missing required dimension"):
+        Report(
+            saved_wh,
+            metrics=["sales"],
+            dimensions=["partner_name"],
+            criteria=[("partner_name", "in report", {"metrics": ["leads"]})],
+        )
+
+    # Saved subreport chain deeper than MAX_REPORT_DEPTH must raise ZillionException
+    spec_ids = []
+    try:
+        r1 = Report(saved_wh, metrics=["leads"], dimensions=["partner_name"])
+        id1 = r1.save()
+        spec_ids.append(id1)
+        prev_id = id1
+        for _ in range(report_module.MAX_REPORT_DEPTH - 1):
+            r = Report(
+                saved_wh,
+                metrics=["leads"],
+                dimensions=["partner_name"],
+                criteria=[("partner_name", "in report", prev_id)],
+            )
+            prev_id = r.save()
+            spec_ids.append(prev_id)
+
+        with pytest.raises(ZillionException, match="Max sub-report depth exceeded"):
+            Report(
+                saved_wh,
+                metrics=["sales"],
+                dimensions=["partner_name"],
+                criteria=[("partner_name", "in report", prev_id)],
+            )
+    finally:
+        for sid in spec_ids:
+            saved_wh.delete_report(sid)
+
+
+def test_report_adhoc_weighting_metric_and_formula_expansion(wh, tmp_path):
+    db_path = tmp_path / "adhoc_weight.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE adhoc_rates (partner_name TEXT PRIMARY KEY, adhoc_rate REAL, adhoc_weight INTEGER)"
+        )
+        conn.execute("INSERT INTO adhoc_rates VALUES ('Partner A', 10.0, 3)")
+        conn.execute("INSERT INTO adhoc_rates VALUES ('Partner B', 20.0, 1)")
+
+    adhoc_ds = DataSource(
+        "adhoc_weight_ds",
+        config={
+            "connect": f"sqlite:///{db_path}",
+            "metrics": [
+                {
+                    "name": "adhoc_rate",
+                    "type": "Float",
+                    "aggregation": "mean",
+                    "weighting_metric": "adhoc_weight",
+                    "rounding": 2,
+                },
+                {
+                    "name": "adhoc_weight",
+                    "type": "Integer",
+                    "aggregation": "sum",
+                },
+                {
+                    "name": "adhoc_rate_formula",
+                    "formula": "{adhoc_rate} * 2",
+                    "aggregation": "mean",
+                    "weighting_metric": "adhoc_weight",
+                    "rounding": 2,
+                },
+            ],
+            "tables": {
+                "main.adhoc_rates": {
+                    "type": TableTypes.METRIC,
+                    "create_fields": True,
+                    "primary_key": ["partner_name"],
+                    "columns": {
+                        "partner_name": {"fields": ["partner_name"]},
+                        "adhoc_rate": {"fields": ["adhoc_rate"]},
+                        "adhoc_weight": {"fields": ["adhoc_weight"]},
+                    },
+                }
+            },
+        },
+    )
+
+    res = wh.execute(
+        metrics=["adhoc_rate", "adhoc_rate_formula"],
+        dimensions=["partner_name"],
+        rollup=RollupTypes.TOTALS,
+        adhoc_datasources=[adhoc_ds],
+    )
+    assert res.rollup_rows.iloc[0]["adhoc_rate"] == 12.5
+    assert res.rollup_rows.iloc[0]["adhoc_rate_formula"] == 25.0
+
+
+def test_report_direct_combined_result_matches_sqlite_fast_path(wh):
+    report = Report(
+        wh,
+        metrics=["revenue", "main_sales_quantity"],
+        dimensions=["partner_name", "campaign_name"],
+        rollup=RollupTypes.ALL,
+        order_by=[("revenue", OrderByTypes.DESC)],
+    )
+    query_results = report._execute_ds_queries(report.queries)
+    assert len(query_results) == 1
+
+    direct = report._create_combined_result(query_results, used_metrics=report.metrics)
+    assert isinstance(direct, report_module.DirectCombinedResult)
+    df_direct = direct.get_final_result(
+        report.metrics,
+        report.dimensions,
+        report.row_filters,
+        report.rollup,
+        report.pivot,
+        report.order_by,
+        report.limit,
+        report.limit_first,
+    )
+
+    sqlite_cr = report_module.SQLiteMemoryCombinedResult(
+        wh, query_results, list(report.ds_dimensions.keys())
+    )
+    try:
+        df_sqlite = sqlite_cr.get_final_result(
+            report.metrics,
+            report.dimensions,
+            report.row_filters,
+            report.rollup,
+            report.pivot,
+            report.order_by,
+            report.limit,
+            report.limit_first,
+        )
+    finally:
+        sqlite_cr.clean_up()
+
+    pd.testing.assert_frame_equal(df_direct, df_sqlite)
+
+
+def test_report_multithread_order_none_workers_and_sibling_kill(wh):
+    import threading
+
+    report = Report(wh, metrics=["revenue"], dimensions=["partner_name"])
+    killed_siblings = []
+    started = threading.Event()
+    release_sibling = threading.Event()
+
+    class SlowSiblingQuery:
+        def execute(self, timeout=None, label=None):
+            started.set()
+            release_sibling.wait(timeout=2)
+            return "slow"
+
+        def kill(self):
+            killed_siblings.append(True)
+            release_sibling.set()
+
+    class FailingQuery:
+        def execute(self, timeout=None, label=None):
+            started.wait(timeout=2)
+            raise RuntimeError("boom")
+
+        def kill(self):
+            pass
+
+    class FastQuery:
+        def __init__(self, value, delay):
+            self.value = value
+            self.delay = delay
+
+        def execute(self, timeout=None, label=None):
+            time.sleep(self.delay)
+            return self.value
+
+    # 1. None DATASOURCE_QUERY_WORKERS + deterministic ordering even when q2 finishes first
+    with update_zillion_config(dict(DATASOURCE_QUERY_WORKERS=None)):
+        ordered = report._execute_ds_queries_multithread(
+            [FastQuery("first", 0.05), FastQuery("second", 0.0)]
+        )
+    assert ordered == ["first", "second"]
+
+    # 2. Failure in one query kills running sibling
+    with update_zillion_config(dict(DATASOURCE_QUERY_WORKERS=2)):
+        with pytest.raises(RuntimeError, match="boom"):
+            report._execute_ds_queries_multithread(
+                [SlowSiblingQuery(), FailingQuery()]
+            )
+    assert killed_siblings == [True]
+
+    # 3. Calling kill() on a DataSourceQuery before _conn is assigned marks KILLED cleanly
+    dsq = report.queries[0]
+    dsq._set_state(ExecutionState.QUERYING, assert_ready=True)
+    try:
+        assert dsq._conn is None
+        dsq.kill()
+        assert dsq._killed
+    finally:
+        dsq._set_state(ExecutionState.READY, set_if_killed=True)
+
+
+def test_report_date_conversion_all_granularities_fractional_seconds(tmp_path):
+    """Verify != and not between handle fractional seconds for year, month,
+    date, hour, and minute conversions."""
+    db_path = tmp_path / "frac_all_parts.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE ev (id INTEGER PRIMARY KEY, created_at DATETIME, val INTEGER)"
+        )
+        conn.execute("INSERT INTO ev VALUES (1, '2020-12-31 23:59:59.500', 10)")
+        conn.execute("INSERT INTO ev VALUES (2, '2021-01-01 00:00:00.000', 20)")
+
+    wh = Warehouse(
+        config={
+            "datasources": {
+                "ev": {
+                    "connect": f"sqlite:///{db_path}",
+                    "tables": {
+                        "main.ev": {
+                            "type": TableTypes.METRIC,
+                            "create_fields": True,
+                            "primary_key": ["id"],
+                            "columns": {
+                                "id": {"fields": ["id"]},
+                                "created_at": {
+                                    "fields": ["created_at"],
+                                    "allow_type_conversions": True,
+                                },
+                                "val": {"fields": ["val"]},
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    )
+
+    cases = [
+        ("year", "!=", "2020"),
+        ("year", "not between", ["2019", "2020"]),
+        ("month", "!=", "2020-12"),
+        ("month", "not between", ["2020-11", "2020-12"]),
+        ("date", "!=", "2020-12-31"),
+        ("date", "not between", ["2020-12-30", "2020-12-31"]),
+        ("hour", "!=", "2020-12-31 23:00:00"),
+        ("hour", "not between", ["2020-12-31 22:00:00", "2020-12-31 23:00:00"]),
+        ("minute", "!=", "2020-12-31 23:59:00"),
+        ("minute", "not between", ["2020-12-31 23:58:00", "2020-12-31 23:59:00"]),
+    ]
+    for field, op, val in cases:
+        res = wh.execute(
+            metrics=["val"], dimensions=["year"], criteria=[(field, op, val)]
+        )
+        assert res.df.index.tolist() == [2021], f"Failed for {(field, op, val)}"
+        assert res.df.loc[2021, "val"] == 20
+
+
+def test_sqlite_combined_result_null_wavg_reserved_names_and_deferred_index(tmp_path):
+    """Verify SQLiteMemoryCombinedResult masks weights on NULL metric rows,
+    quotes SQLite reserved-keyword column names, and defers idx_dims creation."""
+    db_path = tmp_path / "sqlite_cr.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            'CREATE TABLE items (id INTEGER PRIMARY KEY, "group" TEXT, sub TEXT, '
+            '"order" REAL, weight INTEGER)'
+        )
+        conn.execute("INSERT INTO items VALUES (1, 'g1', 'a', 10.0, 100)")
+        conn.execute("INSERT INTO items VALUES (2, 'g1', 'b', NULL, 100)")
+
+    wh = Warehouse(
+        config={
+            "dimensions": [
+                {
+                    "name": "group_formula",
+                    "formula": 'UPPER("{group}")',
+                }
+            ],
+            "datasources": {
+                "s": {
+                    "connect": f"sqlite:///{db_path}",
+                    "metrics": [
+                        {
+                            "name": "order",
+                            "type": "Float",
+                            "aggregation": "mean",
+                            "weighting_metric": "weight",
+                            "rounding": 2,
+                        },
+                        {"name": "weight", "type": "Integer", "aggregation": "sum"},
+                    ],
+                    "tables": {
+                        "main.items": {
+                            "type": TableTypes.METRIC,
+                            "create_fields": True,
+                            "primary_key": ["id"],
+                            "columns": {
+                                "id": {"fields": ["id"]},
+                                "group": {"fields": ["group"]},
+                                "sub": {"fields": ["sub"]},
+                                "order": {"fields": ["order"]},
+                                "weight": {"fields": ["weight"]},
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    )
+
+    # Use formula dimension so rows (g1, a) and (g1, b) are aggregated in SQLite
+    # combined layer rather than in the datasource query.
+    report = Report(wh, metrics=["order"], dimensions=["group_formula"])
+    qrs = report._execute_ds_queries(report.queries)
+    # Build two separate rows by querying at (group, sub) grain and aggregating in SQLite
+    sub_report = Report(wh, metrics=["order", "weight"], dimensions=["group", "sub"])
+    sub_qrs = sub_report._execute_ds_queries(sub_report.queries)
+    cr = report_module.SQLiteMemoryCombinedResult(
+        wh, sub_qrs, ["group", "sub"]
+    )
+    try:
+        # idx_dims must NOT exist right after create_table/load_table
+        idx_rows = cr.cursor.execute(
+            "SELECT name FROM sqlite_temp_master WHERE type='index' AND name='idx_dims'"
+        ).fetchall()
+        assert idx_rows == []
+
+        df = cr.get_final_result(
+            OrderedDict([("order", wh.get_metric("order"))]),
+            OrderedDict([("group", wh.get_dimension("group"))]),
+            row_filters=[],
+            rollup=None,
+            pivot=[],
+            order_by=[],
+            limit=None,
+            limit_first=False,
+        )
+        # Weight of NULL row (100) must NOT dilute weighted mean from 10.0 to 5.0
+        assert df.loc["g1", "order"] == 10.0
+    finally:
+        cr.clean_up()
+
+
+def test_debug_gated_sql_formatting_skips_when_warning_level(wh, monkeypatch):
+    orig_level = default_logger.level
+    sqlformat_calls = []
+    sqla_compile_calls = []
+    orig_sqlformat = report_module.sqlformat
+    orig_sqla_compile = report_module.sqla_compile
+
+    def spy_sqlformat(*args, **kwargs):
+        sqlformat_calls.append(1)
+        return orig_sqlformat(*args, **kwargs)
+
+    def spy_sqla_compile(*args, **kwargs):
+        sqla_compile_calls.append(1)
+        return orig_sqla_compile(*args, **kwargs)
+
+    monkeypatch.setattr(report_module, "sqlformat", spy_sqlformat)
+    monkeypatch.setattr(report_module, "sqla_compile", spy_sqla_compile)
+    default_logger.setLevel(logging.WARNING)
+    try:
+        # Both DirectCombinedResult (1 query) and SQLiteMemoryCombinedResult (formula metric)
+        res1 = wh.execute(metrics=["revenue"], dimensions=["partner_name"])
+        res2 = wh.execute(metrics=["rpl"], dimensions=["partner_name"])
+        assert not res1.df.empty and not res2.df.empty
+        assert sqlformat_calls == []
+        assert sqla_compile_calls == []
+    finally:
+        default_logger.setLevel(orig_level)
+
+
+def test_report_adhoc_dimension_custom_sorter(wh, tmp_path):
+    db_path = tmp_path / "adhoc_sorter.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            "CREATE TABLE bands (band TEXT PRIMARY KEY, score INTEGER)"
+        )
+        conn.execute("INSERT INTO bands VALUES ('low', 1)")
+        conn.execute("INSERT INTO bands VALUES ('high', 3)")
+        conn.execute("INSERT INTO bands VALUES ('medium', 2)")
+
+    adhoc_ds = DataSource(
+        "adhoc_sorter_ds",
+        config={
+            "connect": f"sqlite:///{db_path}",
+            "dimensions": [
+                {
+                    "name": "band",
+                    "type": "String(16)",
+                    "values": ["high", "medium", "low"],
+                    "sorter": "zillion.field.sort_by_value_order",
+                }
+            ],
+            "tables": {
+                "main.bands": {
+                    "type": TableTypes.METRIC,
+                    "create_fields": True,
+                    "primary_key": ["band"],
+                    "columns": {
+                        "band": {"fields": ["band"]},
+                        "score": {"fields": ["score"]},
+                    },
+                }
+            },
+        },
+    )
+
+    res = wh.execute(
+        metrics=["score"],
+        dimensions=["band"],
+        adhoc_datasources=[adhoc_ds],
+    )
+    assert res.df.index.tolist() == ["high", "medium", "low"]
+
+

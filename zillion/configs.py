@@ -136,7 +136,15 @@ def parse_schema_file(f, schema):
     return result
 
 
-def load_warehouse_config(cfg):
+def _normalize_config_path_id(cfg):
+    if not isinstance(cfg, str):
+        return None
+    if "://" in cfg:
+        return cfg
+    return os.path.realpath(os.path.abspath(cfg))
+
+
+def load_warehouse_config(cfg, _include_stack=()):
     """Parse a warehouse JSON config
 
     **Parameters:**
@@ -150,10 +158,21 @@ def load_warehouse_config(cfg):
 
     """
     if isinstance(cfg, dict):
-        return WarehouseConfigSchema().load(cfg)
+        schema = WarehouseConfigSchema()
+        schema.context["config_include_stack"] = tuple(_include_stack)
+        return schema.load(cfg)
+
+    norm_path = _normalize_config_path_id(cfg)
+    include_stack = tuple(_include_stack)
+    if norm_path:
+        if norm_path in include_stack:
+            cycle = " -> ".join(include_stack + (norm_path,))
+            raise ValidationError(f"Circular warehouse config include detected: {cycle}")
+        include_stack = include_stack + (norm_path,)
 
     schema = WarehouseConfigSchema()
     schema.context["config_base_dir"] = _get_config_base_dir(cfg)
+    schema.context["config_include_stack"] = include_stack
     return parse_schema_file(cfg, schema)
 
 
@@ -295,6 +314,8 @@ def is_valid_field_name(val):
     """Validate field name"""
     if val is None:
         raise ValidationError("Field name can not be null")
+    if not isinstance(val, str) or not val:
+        raise ValidationError("Field name can not be empty")
     if val[0] in string.digits:
         raise ValidationError("Field name can not start with a number")
     if set(val) <= FIELD_NAME_ALLOWED_CHARS:
@@ -392,6 +413,31 @@ def is_valid_dimension_values(val):
     raise ValidationError("Invalid dimension values: %s" % val)
 
 
+def _validate_criteria_conversion_row(row):
+    if not isinstance(row, (list, tuple)) or len(row) != 2:
+        raise ValidationError("Criteria conversion row must have 2 items: %s" % row)
+    row_op, row_formula = row
+    if row_op in ("or", "not"):
+        if not isinstance(row_formula, list) or not row_formula:
+            raise ValidationError("Invalid composite criteria conversion: %s" % row)
+        for sub_row in row_formula:
+            _validate_criteria_conversion_row(sub_row)
+        return
+    if row_op not in CRITERIA_OPERATIONS:
+        raise ValidationError("Invalid criteria operation: %s" % row)
+    if callable(row_formula):
+        # No way to check this further, assumes the callable is returning
+        # a properly formated value that would satistify the check below.
+        return
+    # We allow 2-item list/tuple for between/in criteria, otherwise
+    # it must be a string.
+    if not isinstance(row_formula, str):
+        allows_list = row_op in ["between", "not between", "in", "not in"]
+        valid_list = isinstance(row_formula, (list, tuple)) and len(row_formula) == 2
+        if not allows_list or not valid_list:
+            raise ValidationError("Invalid criteria conversion values: %s" % row)
+
+
 def is_valid_datasource_criteria_conversions(val):
     """Validate datasource criteria conversions"""
     if val is None:
@@ -410,28 +456,7 @@ def is_valid_datasource_criteria_conversions(val):
                 % new_criteria
             )
         for row in new_criteria:
-            if not len(row) == 2:
-                raise ValidationError(
-                    "Criteria conversion row must have 2 items: %s" % row
-                )
-            row_op, row_formula = row
-            if not row_op in CRITERIA_OPERATIONS:
-                raise ValidationError("Invalid criteria operation: %s" % row)
-            if callable(row_formula):
-                # No way to check this further, assumes the callable is returning
-                # a properly formated value that would satistify the check below.
-                continue
-            # We allow 2-item list/tuple for between/in criteria, otherwise
-            # it must be a string.
-            if not isinstance(row_formula, str):
-                allows_list = row_op in ["between", "not between", "in", "not in"]
-                valid_list = (
-                    isinstance(row_formula, (list, tuple)) and len(row_formula) == 2
-                )
-                if not allows_list or not valid_list:
-                    raise ValidationError(
-                        "Invalid criteria conversion values: %s" % row
-                    )
+            _validate_criteria_conversion_row(row)
     return True
 
 
@@ -1231,9 +1256,12 @@ class WarehouseConfigSchema(BaseSchema):
         if not includes:
             return data
         base_dir = self.context.get("config_base_dir", None)
+        include_stack = self.context.get("config_include_stack", ())
         for fname in includes.copy():
             include_path = _resolve_config_path(fname, base_dir)
-            config = load_warehouse_config(include_path)
+            config = load_warehouse_config(
+                include_path, _include_stack=include_stack
+            )
             data = dictmerge(config, data, overwrite=True, extend=True)
         return data
 

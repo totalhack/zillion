@@ -259,7 +259,9 @@ class Metric(Field):
         if not res:
             res = {self.name}
         if self.weighting_metric:
-            weighting_field = warehouse.get_field(self.weighting_metric)
+            weighting_field = warehouse.get_field(
+                self.weighting_metric, adhoc_fms=adhoc_fms
+            )
             res |= weighting_field.get_all_raw_fields(warehouse, adhoc_fms=adhoc_fms)
         return res
 
@@ -366,9 +368,8 @@ class Dimension(Field):
         meta=None,
         **kwargs,
     ):
-        if values and isinstance(values, list):
-            self.values = set(self.values)
         self._values_func = None
+        self._values_set = None
 
         super(Dimension, self).__init__(
             name,
@@ -380,6 +381,15 @@ class Dimension(Field):
             meta=meta,
             **kwargs,
         )
+        self._sync_values_set()
+
+    def _sync_values_set(self):
+        if self.values is None or isinstance(self.values, str):
+            self._values_set = None
+            self._values_set_source = None
+        else:
+            self._values_set = set(self.values)
+            self._values_set_source = self.values
 
     def get_values(self, warehouse_id, refresh=False):
         """Get allowed values for this Dimension
@@ -402,8 +412,10 @@ class Dimension(Field):
             func = import_object(self.values)
             self._values_func = func
             self.values = func(warehouse_id, self)
+            self._sync_values_set()
         elif refresh and self._values_func:
-            self.values = func(warehouse_id, self)
+            self.values = self._values_func(warehouse_id, self)
+            self._sync_values_set()
 
         return self.values
 
@@ -429,11 +441,17 @@ class Dimension(Field):
         if not allowed_values:
             return True
 
+        if self._values_set is None or self._values_set_source is not allowed_values:
+            self._sync_values_set()
+        lookup_values = (
+            self._values_set if self._values_set is not None else allowed_values
+        )
+
         values = value if isinstance(value, (list, tuple)) else [value]
         for test_value in values:
             if ignore_none and test_value is None:
                 continue
-            if test_value not in allowed_values:
+            if test_value not in lookup_values:
                 return False
         return True
 
@@ -669,7 +687,9 @@ class FormulaMetric(FormulaField):
         if not res:
             res = {self.name}
         if self.weighting_metric:
-            weighting_field = warehouse.get_field(self.weighting_metric)
+            weighting_field = warehouse.get_field(
+                self.weighting_metric, adhoc_fms=adhoc_fms
+            )
             res |= weighting_field.get_all_raw_fields(warehouse, adhoc_fms=adhoc_fms)
         return res
 
@@ -827,6 +847,59 @@ class FieldManagerMixin:
 
     metrics_attr = "_metrics"
     dimensions_attr = "_dimensions"
+    _field_cache_version = 0
+
+    def _invalidate_field_cache(self):
+        """Invalidate cached field mappings on this FieldManager."""
+        self._field_cache_version = getattr(self, "_field_cache_version", 0) + 1
+        self._field_cache = None
+
+    def _get_field_cache_key(self):
+        children = self.get_child_field_managers()
+        return (
+            getattr(self, "_field_cache_version", 0),
+            len(getattr(self, self.metrics_attr)),
+            len(getattr(self, self.dimensions_attr)),
+            tuple((id(fm), fm._get_field_cache_key()) for fm in children),
+        )
+
+    def _get_base_field_cache(self):
+        key = self._get_field_cache_key()
+        cache = getattr(self, "_field_cache", None)
+        if cache is not None and cache["key"] == key:
+            return cache
+
+        child_metrics = {}
+        child_dimensions = {}
+        for fm in self.get_child_field_managers():
+            fm_cache = fm._get_base_field_cache()
+            child_metrics.update(fm_cache["metrics"])
+            child_dimensions.update(fm_cache["dimensions"])
+
+        direct_metrics = getattr(self, self.metrics_attr)
+        direct_dimensions = getattr(self, self.dimensions_attr)
+
+        metrics = dict(child_metrics)
+        metrics.update(direct_metrics)
+
+        dimensions = dict(child_dimensions)
+        dimensions.update(direct_dimensions)
+
+        fields = dict(child_metrics)
+        fields.update(child_dimensions)
+        fields.update(direct_metrics)
+        fields.update(direct_dimensions)
+
+        cache = {
+            "key": key,
+            "child_metrics": child_metrics,
+            "child_dimensions": child_dimensions,
+            "metrics": metrics,
+            "dimensions": dimensions,
+            "fields": fields,
+        }
+        self._field_cache = cache
+        return cache
 
     def get_child_field_managers(self):
         """Get a list of child FieldManagers"""
@@ -977,28 +1050,35 @@ class FieldManagerMixin:
 
     def get_metrics(self, adhoc_fms=None):
         """Get a dict of all metrics supported by this FieldManager"""
-        metrics = {}
-        for fm in self.get_field_managers(adhoc_fms=adhoc_fms):
-            fm_metrics = fm.get_metrics()
-            metrics.update(fm_metrics)
+        cache = self._get_base_field_cache()
+        if not adhoc_fms:
+            return dict(cache["metrics"])
+        metrics = dict(cache["child_metrics"])
+        for fm in adhoc_fms:
+            metrics.update(fm._get_base_field_cache()["metrics"])
         metrics.update(getattr(self, self.metrics_attr))
         return metrics
 
     def get_dimensions(self, adhoc_fms=None):
         """Get a dict of all dimensions supported by this FieldManager"""
-        dimensions = {}
-        for fm in self.get_field_managers(adhoc_fms=adhoc_fms):
-            fm_dimensions = fm.get_dimensions()
-            dimensions.update(fm_dimensions)
+        cache = self._get_base_field_cache()
+        if not adhoc_fms:
+            return dict(cache["dimensions"])
+        dimensions = dict(cache["child_dimensions"])
+        for fm in adhoc_fms:
+            dimensions.update(fm._get_base_field_cache()["dimensions"])
         dimensions.update(getattr(self, self.dimensions_attr))
         return dimensions
 
     def get_fields(self, adhoc_fms=None):
         """Get a dict of all fields supported by this FieldManager"""
-        fields = {}
-        for fm in self.get_field_managers(adhoc_fms=adhoc_fms):
-            fm_fields = fm.get_fields()
-            fields.update(fm_fields)
+        cache = self._get_base_field_cache()
+        if not adhoc_fms:
+            return dict(cache["fields"])
+        fields = dict(cache["child_metrics"])
+        fields.update(cache["child_dimensions"])
+        for fm in adhoc_fms:
+            fields.update(fm._get_base_field_cache()["fields"])
         fields.update(getattr(self, self.metrics_attr))
         fields.update(getattr(self, self.dimensions_attr))
         return fields
@@ -1040,14 +1120,20 @@ class FieldManagerMixin:
 
     def get_metric_names(self, adhoc_fms=None):
         """Get a set of metric names supported by this FieldManager"""
+        if not adhoc_fms:
+            return set(self._get_base_field_cache()["metrics"].keys())
         return set(self.get_metrics(adhoc_fms=adhoc_fms).keys())
 
     def get_dimension_names(self, adhoc_fms=None):
         """Get a set of dimension names supported by this FieldManager"""
+        if not adhoc_fms:
+            return set(self._get_base_field_cache()["dimensions"].keys())
         return set(self.get_dimensions(adhoc_fms=adhoc_fms).keys())
 
     def get_field_names(self, adhoc_fms=None):
         """Get a set of field names supported by this FieldManager"""
+        if not adhoc_fms:
+            return set(self._get_base_field_cache()["fields"].keys())
         return set(self.get_fields(adhoc_fms=adhoc_fms).keys())
 
     def add_metric(self, metric, force=False):
@@ -1060,6 +1146,7 @@ class FieldManagerMixin:
             warn("Metric %s already exists on %s" % (metric.name, self))
             return
         getattr(self, self.metrics_attr)[metric.name] = metric
+        self._invalidate_field_cache()
 
     def add_dimension(self, dimension, force=False):
         """Add a reference to a dimension to this FieldManager"""
@@ -1072,6 +1159,7 @@ class FieldManagerMixin:
             warn("Dimension %s already exists on %s" % (dimension.name, self))
             return
         getattr(self, self.dimensions_attr)[dimension.name] = dimension
+        self._invalidate_field_cache()
 
     def _add_default_display_names(self, adhoc_fms=None, display_names=None):
         """Populate default display names on all fields"""

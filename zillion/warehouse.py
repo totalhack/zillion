@@ -148,6 +148,7 @@ class Warehouse(FieldManagerMixin):
         """
         dbg("Adding datasource %s" % ds.name)
         self._datasources[ds.name] = ds
+        self._invalidate_field_cache()
         self._clear_supported_dimension_cache()
         if not skip_integrity_checks:
             self.run_integrity_checks()
@@ -164,6 +165,7 @@ class Warehouse(FieldManagerMixin):
         """
         dbg("Removing datasource %s" % ds.name)
         del self._datasources[ds.name]
+        self._invalidate_field_cache()
         self._clear_supported_dimension_cache()
         if not skip_integrity_checks:
             self.run_integrity_checks()
@@ -192,6 +194,7 @@ class Warehouse(FieldManagerMixin):
         # defined or created in the datasources. It may make more sense to
         # only defer population of formula fields.
         self._populate_global_fields(config, force=True)
+        self._invalidate_field_cache()
         self._clear_supported_dimension_cache()
 
     def run_integrity_checks(self, adhoc_datasources=None):
@@ -513,6 +516,7 @@ class Warehouse(FieldManagerMixin):
             dimension_grain,
             criteria=criteria,
             adhoc_datasources=adhoc_datasources,
+            stop_after_first_ds=True,
         )
         if not ds_table_sets:
             msg = self._generate_unsupported_grain_msg(
@@ -571,6 +575,7 @@ class Warehouse(FieldManagerMixin):
                 dimension_grain,
                 criteria=criteria,
                 adhoc_datasources=adhoc_datasources,
+                stop_after_first_ds=True,
             )
             if not ds_table_sets:
                 continue
@@ -702,7 +707,7 @@ class Warehouse(FieldManagerMixin):
                 )
 
                 for pk_field in primary_key:
-                    if not self.has_dimension(pk_field):
+                    if not self.has_dimension(pk_field, adhoc_fms=adhoc_datasources):
                         errors.append(
                             "Primary key field is not a dimension: %s" % pk_field
                         )
@@ -717,18 +722,25 @@ class Warehouse(FieldManagerMixin):
     def _check_weighting_metrics(self, adhoc_datasources=None):
         """Integrity check for weighting metrics"""
         errors = []
+        table_fields_cache = {}
+        field_managers = self.get_field_managers(adhoc_fms=adhoc_datasources)
 
         for metric in self.get_metrics(adhoc_fms=adhoc_datasources).values():
             if not metric.weighting_metric:
                 continue
 
-            for ds in self.get_field_managers(adhoc_fms=adhoc_datasources):
+            for ds in field_managers:
                 tables = ds.get_tables_with_field(metric.name)
                 if not tables:
                     continue
 
                 for table in tables:
-                    if metric.weighting_metric not in get_table_fields(table):
+                    cache_key = (ds.name, table.fullname)
+                    table_fields = table_fields_cache.get(cache_key)
+                    if table_fields is None:
+                        table_fields = get_table_fields(table)
+                        table_fields_cache[cache_key] = table_fields
+                    if metric.weighting_metric not in table_fields:
                         errors.append(
                             "Table %s->%s has metric %s but not weighting metric %s"
                             % (
@@ -1010,6 +1022,7 @@ class Warehouse(FieldManagerMixin):
         dimension_grain,
         criteria=None,
         adhoc_datasources=None,
+        stop_after_first_ds=False,
     ):
         """Get a list of TableSets that can satisfy the grain in each datasource
 
@@ -1028,6 +1041,9 @@ class Warehouse(FieldManagerMixin):
         `criteria_limits`.
         * **adhoc_datasources** - (*list, optional*) A list of FieldManagers for
         this request
+        * **stop_after_first_ds** - (*bool, optional*) If True, search
+        datasources in priority order and stop after the first datasource with
+        matching table sets.
 
         **Returns:**
 
@@ -1036,7 +1052,16 @@ class Warehouse(FieldManagerMixin):
 
         """
         ds_table_sets = {}
-        for ds_name, ds_tables_with_field in ds_tables.items():
+        ordered_ds_names = list(ds_tables.keys())
+        if stop_after_first_ds and getattr(self, "ds_priority", None):
+            priority_names = [n for n in self.ds_priority if n in ds_tables]
+            priority_set = set(priority_names)
+            ordered_ds_names = priority_names + [
+                n for n in ordered_ds_names if n not in priority_set
+            ]
+
+        for ds_name in ordered_ds_names:
+            ds_tables_with_field = ds_tables[ds_name]
             ds = self.get_datasource(ds_name, adhoc_datasources=adhoc_datasources)
             possible_table_sets = ds.find_possible_table_sets(
                 ds_tables_with_field,
@@ -1044,10 +1069,13 @@ class Warehouse(FieldManagerMixin):
                 grain,
                 dimension_grain,
                 criteria=criteria,
+                stop_at_best_priority=stop_after_first_ds,
             )
             if not possible_table_sets:
                 continue
             ds_table_sets[ds_name] = possible_table_sets
+            if stop_after_first_ds:
+                break
         dbg(ds_table_sets)
         return ds_table_sets
 

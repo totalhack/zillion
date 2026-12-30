@@ -161,6 +161,9 @@ class QuestionPlan:
     combine_strategy: str = DEFAULT_COMBINE_STRATEGY
     combine_on: list[str] = field(default_factory=list)
     wrangling_steps: list[dict[str, Any]] = field(default_factory=list)
+    _validated_cache: dict[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -294,6 +297,27 @@ def execute_question_plan(
     progress_callback: ProgressCallback | None = None,
 ):
     """Execute a prepared question plan and return combined data plus summary."""
+    _validate_wrangling_steps(
+        plan.wrangling_steps,
+        report_specs=plan.report_specs,
+        combine_strategy=plan.combine_strategy,
+        combine_on=plan.combine_on,
+        warehouse=warehouse,
+        adhoc_datasources=adhoc_datasources,
+    )
+
+    cached_entries = None
+    use_default_validator = _validate_report_spec is _default_validate_report_spec
+    if (
+        use_default_validator
+        and plan._validated_cache is not None
+        and plan._validated_cache.get("warehouse") is warehouse
+        and plan._validated_cache.get("adhoc_datasources") == adhoc_datasources
+        and plan._validated_cache.get("allow_partial") == allow_partial
+        and len(plan._validated_cache.get("entries", ())) == len(plan.report_specs)
+    ):
+        cached_entries = plan._validated_cache["entries"]
+
     executed_reports = []
     warnings = list(plan.warnings)
     for index, spec in enumerate(plan.report_specs):
@@ -303,17 +327,35 @@ def execute_question_plan(
             report_index=index,
             spec=spec,
         )
-        spec_to_run = _validate_report_spec(
-            warehouse,
-            spec,
-            adhoc_datasources=adhoc_datasources,
-            allow_partial=allow_partial,
-        )
-        spec_to_run.setdefault("allow_partial", allow_partial)
-        result = warehouse.execute(
-            adhoc_datasources=adhoc_datasources,
-            **spec_to_run,
-        )
+        prebuilt_report = None
+        if cached_entries is not None and cached_entries[index][0] == spec:
+            spec_to_run, prebuilt_report = (
+                dict(cached_entries[index][0]),
+                cached_entries[index][1],
+            )
+        elif use_default_validator and hasattr(warehouse, "get_metric"):
+            spec_to_run, prebuilt_report = _validate_report_spec_with_report(
+                warehouse,
+                spec,
+                adhoc_datasources=adhoc_datasources,
+                allow_partial=allow_partial,
+            )
+        else:
+            spec_to_run = _validate_report_spec(
+                warehouse,
+                spec,
+                adhoc_datasources=adhoc_datasources,
+                allow_partial=allow_partial,
+            )
+            spec_to_run.setdefault("allow_partial", allow_partial)
+
+        if prebuilt_report is not None:
+            result = prebuilt_report.execute()
+        else:
+            result = warehouse.execute(
+                adhoc_datasources=adhoc_datasources,
+                **spec_to_run,
+            )
         executed_reports.append(
             ExecutedQuestionReport(index=index, spec=spec_to_run, result=result)
         )
@@ -373,14 +415,11 @@ def combine_report_data(
 ):
     """Combine multiple report dataframes into a single data payload."""
     combine_on = combine_on or []
-    frames = [report.result.df.copy() for report in executed_reports]
-    if not frames:
-        return pd.DataFrame()
-    if len(frames) == 1:
-        return frames[0]
-
     if combine_strategy not in SUPPORTED_COMBINE_STRATEGIES:
         raise ValueError(f"Unsupported combine strategy: {combine_strategy}")
+
+    if not executed_reports:
+        return {} if combine_strategy == "separate" else pd.DataFrame()
 
     if combine_strategy == "separate":
         return {
@@ -396,17 +435,21 @@ def combine_report_data(
             labeled_frames.append(frame)
         return pd.concat(labeled_frames, ignore_index=True, sort=False)
 
+    raw_frames = [report.result.df for report in executed_reports]
+    if len(raw_frames) == 1:
+        return raw_frames[0].copy()
+
     if combine_strategy == "join_on_index":
-        return _join_frames_on_index(frames)
+        return _join_frames_on_index(raw_frames)
 
     if combine_strategy == "merge":
-        return _merge_frames(frames, combine_on=combine_on)
+        return _merge_frames(raw_frames, combine_on=combine_on)
 
-    auto_keys = combine_on or _infer_merge_keys(frames)
+    auto_keys = combine_on or _infer_merge_keys(raw_frames)
     if auto_keys:
-        return _merge_frames(frames, combine_on=auto_keys)
-    if _can_join_on_index(frames):
-        return _join_frames_on_index(frames)
+        return _merge_frames(raw_frames, combine_on=auto_keys)
+    if _can_join_on_index(raw_frames):
+        return _join_frames_on_index(raw_frames)
     return combine_report_data(executed_reports, combine_strategy="concat_rows")
 
 
@@ -488,11 +531,19 @@ def _join_frames_on_index(frames):
 
 
 def _infer_merge_keys(frames):
+    """Infer merge keys from shared named index levels (dimensions), never
+    from metric value columns."""
     shared = None
-    for frame in frames:
-        columns = set(frame.reset_index().columns)
-        shared = columns if shared is None else shared & columns
-    return sorted(shared or [])
+    first_order = []
+    for i, frame in enumerate(frames):
+        index_dims = [name for name in frame.index.names if name is not None]
+        if i == 0:
+            first_order = index_dims
+        dim_set = set(index_dims)
+        shared = dim_set if shared is None else shared & dim_set
+    if not shared:
+        return []
+    return [name for name in first_order if name in shared]
 
 
 def _merge_frames(frames, combine_on):
@@ -676,6 +727,208 @@ def _validate_question_plan_coverage(
     )
 
 
+def _estimate_combined_columns(
+    report_specs, combine_strategy, combine_on=None, warehouse=None, adhoc_datasources=None
+):
+    """Best-effort set of available columns after combining `report_specs`.
+    Returns None when column names cannot be statically determined (e.g. pivoted
+    reports or metrics with technicals that add derived columns)."""
+    if not report_specs or combine_strategy == "separate":
+        return None
+
+    available = set()
+    seen_metrics = set()
+    for idx, spec in enumerate(report_specs):
+        if spec.get("pivot"):
+            return None
+        dims = spec.get("dimensions") or []
+        metrics = spec.get("metrics") or []
+        for dim in dims:
+            if isinstance(dim, dict):
+                name = dim.get("name")
+                if not name:
+                    return None
+                available.add(name)
+            else:
+                available.add(dim)
+        for metric in metrics:
+            if isinstance(metric, dict):
+                if metric.get("technical"):
+                    return None
+                name = metric.get("name")
+                if not name:
+                    return None
+            else:
+                name = metric
+                if warehouse is not None and hasattr(warehouse, "get_metric"):
+                    try:
+                        m_def = warehouse.get_metric(
+                            name, adhoc_fms=adhoc_datasources
+                        )
+                        if getattr(m_def, "technical", None):
+                            return None
+                    except Exception:
+                        pass
+            if idx > 0 and name in seen_metrics:
+                available.add(f"report_{idx}_{name}")
+            seen_metrics.add(name)
+            available.add(name)
+
+    if combine_strategy == "concat_rows" or (
+        combine_strategy == "auto" and len(report_specs) > 1
+    ):
+        available.add("report_index")
+    for key in combine_on or []:
+        available.add(key)
+    return available
+
+
+def _validate_wrangling_steps(
+    wrangling_steps,
+    report_specs=None,
+    combine_strategy=DEFAULT_COMBINE_STRATEGY,
+    combine_on=None,
+    warehouse=None,
+    adhoc_datasources=None,
+):
+    """Validate wrangling step schemas and referenced columns before report
+    execution."""
+    wrangling_steps = wrangling_steps or []
+    raiseifnot(
+        isinstance(wrangling_steps, list),
+        "wrangling_steps must be a list",
+        exc=ValueError,
+    )
+
+    known_columns = _estimate_combined_columns(
+        report_specs,
+        combine_strategy,
+        combine_on=combine_on,
+        warehouse=warehouse,
+        adhoc_datasources=adhoc_datasources,
+    )
+
+    for step in wrangling_steps:
+        raiseifnot(
+            isinstance(step, dict),
+            f"Each wrangling step must be a dict, got {type(step).__name__}",
+            exc=ValueError,
+        )
+        operation = step.get("operation")
+        raiseif(
+            operation not in SUPPORTED_WRANGLING_OPERATIONS,
+            f"Unsupported wrangling operation: {operation}",
+        )
+
+        if operation == "select_columns":
+            columns = step.get("columns")
+            raiseifnot(
+                isinstance(columns, list)
+                and bool(columns)
+                and all(isinstance(col, str) and col for col in columns),
+                "select_columns requires a non-empty list of column name strings",
+                exc=ValueError,
+            )
+            if known_columns is not None:
+                missing = [col for col in columns if col not in known_columns]
+                raiseif(
+                    missing,
+                    f"select_columns references unknown columns: {missing}",
+                    exc=ValueError,
+                )
+                known_columns = set(columns)
+
+        elif operation == "rename_columns":
+            mapping = step.get("mapping")
+            raiseifnot(
+                isinstance(mapping, dict)
+                and all(
+                    isinstance(k, str) and isinstance(v, str) and k and v
+                    for k, v in mapping.items()
+                ),
+                "rename_columns requires a dict mapping old column names to new column names",
+                exc=ValueError,
+            )
+            if known_columns is not None:
+                known_columns = {mapping.get(col, col) for col in known_columns}
+
+        elif operation == "sort_values":
+            by = step.get("by")
+            if isinstance(by, str):
+                by_cols = [by]
+            elif isinstance(by, list):
+                by_cols = by
+            else:
+                by_cols = []
+            raiseifnot(
+                bool(by_cols)
+                and all(isinstance(col, str) and col for col in by_cols),
+                "sort_values requires a non-empty 'by' column list or string",
+                exc=ValueError,
+            )
+            if "ascending" in step:
+                asc = step["ascending"]
+                valid_asc = isinstance(asc, bool) or (
+                    isinstance(asc, list)
+                    and len(asc) == len(by_cols)
+                    and all(isinstance(item, bool) for item in asc)
+                )
+                raiseifnot(
+                    valid_asc,
+                    "sort_values 'ascending' must be a bool or list of bools matching 'by'",
+                    exc=ValueError,
+                )
+            if known_columns is not None:
+                missing = [col for col in by_cols if col not in known_columns]
+                raiseif(
+                    missing,
+                    f"sort_values references unknown columns: {missing}",
+                    exc=ValueError,
+                )
+
+        elif operation == "fillna":
+            raiseifnot(
+                "value" in step,
+                "fillna requires a 'value' argument",
+                exc=ValueError,
+            )
+
+        elif operation == "filter_rows":
+            filters = step.get("filters")
+            raiseifnot(
+                isinstance(filters, list),
+                "filter_rows requires a 'filters' list",
+                exc=ValueError,
+            )
+            for row in filters:
+                raiseifnot(
+                    isinstance(row, (list, tuple)) and len(row) == 3,
+                    f"Each filter_rows item must be [field, operator, value], got: {row}",
+                    exc=ValueError,
+                )
+                field_name, operator, value = row
+                raiseifnot(
+                    isinstance(field_name, str) and bool(field_name),
+                    f"Invalid filter_rows field name: {field_name}",
+                    exc=ValueError,
+                )
+                raiseif(
+                    operator not in SUPPORTED_FILTER_OPERATORS,
+                    f"Unsupported filter operator: {operator}",
+                    exc=ValueError,
+                )
+                if operator in ("in", "not in"):
+                    raiseifnot(
+                        isinstance(value, (list, tuple, set)),
+                        f"filter_rows '{operator}' requires a list/tuple/set value",
+                        exc=ValueError,
+                    )
+                if known_columns is not None and field_name not in known_columns:
+                    raise ValueError(
+                        f"filter_rows references unknown column: {field_name}"
+                    )
+
+
 def _normalize_question_plan(
     warehouse: "Warehouse",
     question: str,
@@ -696,43 +949,58 @@ def _normalize_question_plan(
         "Question plan requested too many reports",
     )
 
-    report_specs = [
-        _validate_report_spec(
-            warehouse,
-            spec,
-            adhoc_datasources=adhoc_datasources,
-            allow_partial=allow_partial,
-        )
-        for spec in raw_report_specs
-    ]
+    validated_entries = []
+    report_specs = []
+    use_default_validator = _validate_report_spec is _default_validate_report_spec
+    for spec in raw_report_specs:
+        if use_default_validator and hasattr(warehouse, "get_metric"):
+            normalized, report = _validate_report_spec_with_report(
+                warehouse,
+                spec,
+                adhoc_datasources=adhoc_datasources,
+                allow_partial=allow_partial,
+            )
+            report_specs.append(normalized)
+            validated_entries.append((dict(normalized), report))
+        else:
+            normalized = _validate_report_spec(
+                warehouse,
+                spec,
+                adhoc_datasources=adhoc_datasources,
+                allow_partial=allow_partial,
+            )
+            report_specs.append(normalized)
+
     combine_strategy = raw_plan.get("combine_strategy") or DEFAULT_COMBINE_STRATEGY
     raiseif(
         combine_strategy not in SUPPORTED_COMBINE_STRATEGIES,
         f"Unsupported combine strategy: {combine_strategy}",
     )
+    combine_on = raw_plan.get("combine_on") or []
     wrangling_steps = raw_plan.get("wrangling_steps") or []
-    raiseifnot(
-        isinstance(wrangling_steps, list),
-        "wrangling_steps must be a list",
-        exc=ValueError,
+    _validate_wrangling_steps(
+        wrangling_steps,
+        report_specs=report_specs,
+        combine_strategy=combine_strategy,
+        combine_on=combine_on,
+        warehouse=warehouse,
+        adhoc_datasources=adhoc_datasources,
     )
-    for step in wrangling_steps:
-        raiseifnot(
-            isinstance(step, dict),
-            f"Each wrangling step must be a dict, got {type(step).__name__}",
-            exc=ValueError,
-        )
-        operation = step.get("operation")
-        raiseif(
-            operation not in SUPPORTED_WRANGLING_OPERATIONS,
-            f"Unsupported wrangling operation: {operation}",
-        )
     _validate_question_plan_coverage(
         warehouse,
         question,
         report_specs,
         adhoc_datasources=adhoc_datasources,
     )
+
+    validated_cache = None
+    if validated_entries:
+        validated_cache = {
+            "warehouse": warehouse,
+            "adhoc_datasources": adhoc_datasources,
+            "allow_partial": allow_partial,
+            "entries": validated_entries,
+        }
 
     return QuestionPlan(
         question=question,
@@ -744,12 +1012,13 @@ def _normalize_question_plan(
         warnings=raw_plan.get("warnings") or [],
         requires_confirmation=bool(raw_plan.get("requires_confirmation")),
         combine_strategy=combine_strategy,
-        combine_on=raw_plan.get("combine_on") or [],
+        combine_on=combine_on,
         wrangling_steps=wrangling_steps,
+        _validated_cache=validated_cache,
     )
 
 
-def _validate_report_spec(
+def _validate_report_spec_with_report(
     warehouse: "Warehouse",
     spec,
     adhoc_datasources=None,
@@ -791,12 +1060,30 @@ def _validate_report_spec(
         _raise_if_agent_field_disabled(warehouse, field_name, field_def)
 
     normalized.setdefault("allow_partial", allow_partial)
-    Report(
+    report = Report(
         warehouse,
         adhoc_datasources=adhoc_datasources,
         **normalized,
     )
+    return normalized, report
+
+
+def _validate_report_spec(
+    warehouse: "Warehouse",
+    spec,
+    adhoc_datasources=None,
+    allow_partial: bool = False,
+):
+    normalized, _ = _validate_report_spec_with_report(
+        warehouse,
+        spec,
+        adhoc_datasources=adhoc_datasources,
+        allow_partial=allow_partial,
+    )
     return normalized
+
+
+_default_validate_report_spec = _validate_report_spec
 
 
 def _value_uses_sql_date_expression(value):

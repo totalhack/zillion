@@ -394,6 +394,14 @@ def get_sqla_criterion_expr(column, criterion, negate=False):
     """
     field, op, values = criterion
     op = op.lower()
+    if op == "or":
+        clause = sa.or_(*(get_sqla_criterion_expr(column, sub) for sub in values))
+        return sa.not_(clause) if negate else clause
+    if op == "not":
+        clause = sa.not_(
+            sa.and_(*(get_sqla_criterion_expr(column, sub) for sub in values))
+        )
+        return sa.not_(clause) if negate else clause
     if not isinstance(values, (list, tuple)):
         values = [values]
 
@@ -403,6 +411,7 @@ def get_sqla_criterion_expr(column, criterion, negate=False):
     if op == "=":
         clauses = [column == v if v is not None else column.is_(None) for v in values]
     elif op == "!=":
+        use_or = False
         clauses = [column != v if v is not None else column.isnot(None) for v in values]
     elif op == ">":
         clauses = [column > v for v in values]
