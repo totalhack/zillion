@@ -1184,9 +1184,53 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 other_hops.append(nbr)
         return pk_hops + other_hops
 
+    def _get_table_priority(self, table_name):
+        table = self.get_table(table_name, check_active=False)
+        priority = getattr(table.zillion, "priority", 1)
+        return 1 if priority is None else priority
+
+    def _get_join_fact_dim_tables(self, join):
+        """Return dimension table names entered directly from a metric table."""
+        fact_dims = set()
+        for jp in join.join_parts:
+            if len(jp.table_names) == 2:
+                src, dst = jp.table_names
+                if (
+                    self.get_table(src, check_active=False).zillion.type
+                    == TableTypes.METRIC
+                    and self.get_table(dst, check_active=False).zillion.type
+                    == TableTypes.DIMENSION
+                ):
+                    fact_dims.add(dst)
+        return fact_dims
+
+    def _get_path_fact_dim_count(self, path):
+        fact_dims = set()
+        for src, dst in zip(path, path[1:]):
+            if (
+                self.get_table(src, check_active=False).zillion.type
+                == TableTypes.METRIC
+                and self.get_table(dst, check_active=False).zillion.type
+                == TableTypes.DIMENSION
+            ):
+                fact_dims.add(dst)
+        return len(fact_dims)
+
+    def _join_combo_rank_key(self, combo):
+        """Rank join combinations by fewest tables, lowest table priority sum,
+        fewest metric->dimension attachments (favoring dim->parent hierarchies),
+        and fewest separate join branches."""
+        table_names = set()
+        fact_dims = set()
+        for join, _ in combo:
+            table_names |= set(join.table_names)
+            fact_dims |= self._get_join_fact_dim_tables(join)
+        priority_sum = sum(self._get_table_priority(t) for t in table_names)
+        return (len(table_names), priority_sum, len(fact_dims), len(combo))
+
     def _shortest_path_to_dimension(self, table, dimension, valid_first_hops):
-        """Find the shortest valid join path from `table` to any table
-        providing `dimension` using BFS."""
+        """Find the best shortest valid join path from `table` to any table
+        providing `dimension` using level-by-level BFS."""
         dim_columns = self.get_columns_with_field(dimension)
         dim_column_table_map = {c.table.fullname: c for c in dim_columns}
         if not dim_column_table_map:
@@ -1198,34 +1242,65 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 self, [start], field_map={dimension: dim_column_table_map[start]}
             )
 
-        visited = {start}
-        queue = deque()
-        for nbr in valid_first_hops:
-            if nbr in visited:
-                continue
-            visited.add(nbr)
-            path = [start, nbr]
-            if nbr in dim_column_table_map:
-                return join_from_path(
-                    self, path, field_map={dimension: dim_column_table_map[nbr]}
-                )
-            queue.append(path)
+        main_pk = table.zillion.primary_key
 
-        while queue:
-            path = queue.popleft()
-            curr = path[-1]
-            for nbr in self._graph.successors(curr):
-                if nbr in visited:
-                    continue
-                visited.add(nbr)
-                next_path = path + [nbr]
-                if nbr in dim_column_table_map:
-                    return join_from_path(
-                        self,
-                        next_path,
-                        field_map={dimension: dim_column_table_map[nbr]},
-                    )
-                queue.append(next_path)
+        def path_rank(path):
+            first_hop_pk = (
+                len(path) > 1
+                and bool(main_pk)
+                and self.get_table(path[1], check_active=False).zillion.primary_key
+                == main_pk
+            )
+            return (
+                0 if first_hop_pk else 1,
+                sum(self._get_table_priority(t) for t in path),
+                self._get_path_fact_dim_count(path),
+            )
+
+        closed = {start}
+        current_level = {}
+        matches = []
+        for nbr in valid_first_hops:
+            if nbr in closed:
+                continue
+            path = [start, nbr]
+            rank = path_rank(path)
+            if nbr in dim_column_table_map:
+                matches.append((rank, path))
+            elif nbr not in current_level or rank < current_level[nbr][0]:
+                current_level[nbr] = (rank, path)
+
+        if matches:
+            best_path = min(matches, key=lambda item: item[0])[1]
+            return join_from_path(
+                self,
+                best_path,
+                field_map={dimension: dim_column_table_map[best_path[-1]]},
+            )
+
+        while current_level:
+            closed |= set(current_level.keys())
+            next_level = {}
+            matches = []
+            for _, path in current_level.values():
+                curr = path[-1]
+                for nbr in self._graph.successors(curr):
+                    if nbr in closed:
+                        continue
+                    next_path = path + [nbr]
+                    rank = path_rank(next_path)
+                    if nbr in dim_column_table_map:
+                        matches.append((rank, next_path))
+                    elif nbr not in next_level or rank < next_level[nbr][0]:
+                        next_level[nbr] = (rank, next_path)
+            if matches:
+                best_path = min(matches, key=lambda item: item[0])[1]
+                return join_from_path(
+                    self,
+                    best_path,
+                    field_map={dimension: dim_column_table_map[best_path[-1]]},
+                )
+            current_level = next_level
 
         return None
 
@@ -2261,8 +2336,10 @@ class DataSource(FieldManagerMixin, PrintMixin):
         full_dim_mask = (1 << len(grain_list)) - 1
 
         table_bits = {}
+        table_priorities = {}
         dim_masks = []
         tbl_masks = []
+        fact_dim_masks = []
         for join, covered_fields in sorted_join_fields:
             d_mask = 0
             for dim in covered_fields:
@@ -2275,16 +2352,38 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 if t_bit is None:
                     t_bit = 1 << len(table_bits)
                     table_bits[tname] = t_bit
+                    table_priorities[t_bit] = self._get_table_priority(tname)
                 t_mask |= t_bit
+            fd_mask = 0
+            for tname in self._get_join_fact_dim_tables(join):
+                fd_mask |= table_bits[tname]
             dim_masks.append(d_mask)
             tbl_masks.append(t_mask)
+            fact_dim_masks.append(fd_mask)
+
+        # Shift priorities by min_priority so every table weight is >= 0.
+        # For any fixed table count, sum(p - min_p) preserves exact ordering of
+        # sum(p) while keeping partial priority sums monotonically non-decreasing
+        # for branch-and-bound pruning.
+        min_priority = min(table_priorities.values()) if table_priorities else 0
+        bit_shifted_prio = {
+            bit: prio - min_priority for bit, prio in table_priorities.items()
+        }
+
+        def mask_priority(t_mask):
+            total = 0
+            m = t_mask
+            while m:
+                bit = m & -m
+                total += bit_shifted_prio[bit]
+                m ^= bit
+            return total
 
         max_joins = zillion_config.get("DATASOURCE_MAX_JOINS", None)
         max_candidates = zillion_config.get("DATASOURCE_MAX_JOIN_CANDIDATES", None)
 
         required_indices = []
         covered_mask = 0
-        req_tbl_mask = 0
         active = list(range(len(sorted_join_fields)))
 
         # Fixed-point reduction: peel off uniquely required joins and drop
@@ -2303,13 +2402,19 @@ class DataSource(FieldManagerMixin, PrintMixin):
                         continue
                     rem_i = dim_masks[idx] & uncovered_mask
                     t_i = tbl_masks[idx]
+                    fd_i = fact_dim_masks[idx]
                     for other_pos, other in enumerate(active):
                         if idx == other or other in dominated:
                             continue
                         rem_o = dim_masks[other] & uncovered_mask
                         t_o = tbl_masks[other]
-                        if (t_i & t_o) == t_i and (rem_o & ~rem_i) == 0:
-                            if t_i != t_o or rem_i != rem_o or pos < other_pos:
+                        fd_o = fact_dim_masks[other]
+                        if (
+                            (t_i & t_o) == t_i
+                            and (rem_o & ~rem_i) == 0
+                            and (fd_i & fd_o) == fd_i
+                        ):
+                            if t_i != t_o or rem_i != rem_o or fd_i != fd_o or pos < other_pos:
                                 dominated.add(other)
                 if dominated:
                     active = [idx for idx in active if idx not in dominated]
@@ -2327,7 +2432,6 @@ class DataSource(FieldManagerMixin, PrintMixin):
                     req_idx = covering[0]
                     required_indices.append(req_idx)
                     covered_mask |= dim_masks[req_idx]
-                    req_tbl_mask |= tbl_masks[req_idx]
                     active.remove(req_idx)
                     changed = True
                     break
@@ -2344,6 +2448,13 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 if not is_sub:
                     filtered_required.append(idx)
             required_indices = filtered_required
+
+        req_tbl_mask = 0
+        req_fact_dim_mask = 0
+        for idx in required_indices:
+            req_tbl_mask |= tbl_masks[idx]
+            req_fact_dim_mask |= fact_dim_masks[idx]
+        req_prio = mask_priority(req_tbl_mask)
 
         dbg(f"{len(sorted_join_fields)} total joins, {len(required_indices)} required")
 
@@ -2362,25 +2473,30 @@ class DataSource(FieldManagerMixin, PrintMixin):
             for bit in uncovered_bits
         }
 
-        best_table_count = float("inf")
+        best_score = (float("inf"), float("inf"), float("inf"), float("inf"))
         best_combo = None
         all_combos = []
         seen_combo_keys = set()
 
-        def search(chosen, cur_dim_mask, cur_tbl_mask, depth):
-            nonlocal best_table_count, best_combo
+        def search(chosen, cur_dim_mask, cur_tbl_mask, cur_prio, cur_fd_mask, depth):
+            nonlocal best_score, best_combo
 
             if cur_dim_mask == full_dim_mask:
-                t_count = cur_tbl_mask.bit_count()
+                score = (
+                    cur_tbl_mask.bit_count(),
+                    cur_prio,
+                    cur_fd_mask.bit_count(),
+                    len(chosen),
+                )
                 if not return_all_candidates:
-                    if t_count < best_table_count:
-                        best_table_count = t_count
+                    if score < best_score:
+                        best_score = score
                         best_combo = list(chosen)
                 else:
                     combo_key = frozenset(chosen)
                     if combo_key not in seen_combo_keys:
                         seen_combo_keys.add(combo_key)
-                        all_combos.append((t_count, list(chosen)))
+                        all_combos.append((score, list(chosen)))
                 return
 
             if max_joins is not None and depth >= max_joins:
@@ -2389,8 +2505,16 @@ class DataSource(FieldManagerMixin, PrintMixin):
             if return_all_candidates and max_candidates and len(all_combos) >= max_candidates:
                 return
 
-            if not return_all_candidates and cur_tbl_mask.bit_count() >= best_table_count:
-                return
+            cur_t = cur_tbl_mask.bit_count()
+            if not return_all_candidates:
+                if cur_t > best_score[0]:
+                    return
+                if (
+                    cur_t == best_score[0]
+                    and (cur_t, cur_prio, cur_fd_mask.bit_count(), len(chosen) + 1)
+                    >= best_score
+                ):
+                    return
 
             # Minimum Remaining Values (MRV): pick uncovered dimension with fewest options
             rem_mask = full_dim_mask & ~cur_dim_mask
@@ -2406,20 +2530,35 @@ class DataSource(FieldManagerMixin, PrintMixin):
                     if len(opts) <= 1:
                         break
 
-            ordered_opts = sorted(
-                best_options,
-                key=lambda idx: (
-                    (cur_tbl_mask | tbl_masks[idx]).bit_count(),
-                    -(dim_masks[idx] & ~cur_dim_mask).bit_count(),
-                ),
-            )
+            def opt_sort_key(idx):
+                added_tbls = tbl_masks[idx] & ~cur_tbl_mask
+                added_t = added_tbls.bit_count()
+                newly_covered = (dim_masks[idx] & ~cur_dim_mask).bit_count()
+                added_fd = (fact_dim_masks[idx] & ~cur_fd_mask).bit_count()
+                if newly_covered:
+                    return (
+                        added_t / newly_covered,
+                        mask_priority(added_tbls) / newly_covered,
+                        added_fd / newly_covered,
+                        -newly_covered,
+                        added_t,
+                    )
+                return (float("inf"), float("inf"), float("inf"), 0, added_t)
+
+            ordered_opts = sorted(best_options, key=opt_sort_key)
 
             for idx in ordered_opts:
                 t_idx = tbl_masks[idx]
                 next_tbl_mask = cur_tbl_mask | t_idx
+                next_t = next_tbl_mask.bit_count()
+                if not return_all_candidates and next_t > best_score[0]:
+                    continue
+                next_prio = cur_prio + mask_priority(t_idx & ~cur_tbl_mask)
+                next_fd_mask = cur_fd_mask | fact_dim_masks[idx]
                 if (
                     not return_all_candidates
-                    and next_tbl_mask.bit_count() >= best_table_count
+                    and (next_t, next_prio, next_fd_mask.bit_count(), len(chosen) + 1)
+                    >= best_score
                 ):
                     continue
                 if any(
@@ -2429,7 +2568,14 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 ):
                     continue
                 chosen.append(idx)
-                search(chosen, cur_dim_mask | dim_masks[idx], next_tbl_mask, depth + 1)
+                search(
+                    chosen,
+                    cur_dim_mask | dim_masks[idx],
+                    next_tbl_mask,
+                    next_prio,
+                    next_fd_mask,
+                    depth + 1,
+                )
                 chosen.pop()
                 if (
                     return_all_candidates
@@ -2438,7 +2584,14 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 ):
                     return
 
-        search(list(required_indices), covered_mask, req_tbl_mask, 0)
+        search(
+            list(required_indices),
+            covered_mask,
+            req_tbl_mask,
+            req_prio,
+            req_fact_dim_mask,
+            0,
+        )
 
         if not return_all_candidates:
             if best_combo is None:
@@ -2482,11 +2635,10 @@ class DataSource(FieldManagerMixin, PrintMixin):
         return result
 
     def _choose_best_join_combination(self, candidates, full_grain=None):
-        """Choose the best join combination from the candidates. Currently
-        "best" is just defined as the candidate with the fewest tables."""
-        ordered = sorted(
-            candidates, key=lambda x: len(iter_or([y[0].table_names for y in x]))
-        )
+        """Choose the best join combination from the candidates by fewest
+        tables, then lowest table priority sum, fewest metric->dimension
+        attachments, and fewest separate branches."""
+        ordered = sorted(candidates, key=self._join_combo_rank_key)
         chosen = ordered[0]
         join_fields = {}
         for join, covered_fields in chosen:
@@ -2512,13 +2664,33 @@ class DataSource(FieldManagerMixin, PrintMixin):
         join_fields = self._invert_field_joins(field_joins)
         self._populate_max_join_field_coverage(join_fields, grain)
 
-        # Sort by number of dims covered desc, number of tables involved asc
-        sorted_join_fields = sorted(
-            join_fields.items(), key=lambda kv: (len(kv[1]), -len(kv[0])), reverse=True
-        )
+        main_pk = table.zillion.primary_key
 
-        if not return_all_candidates and len(sorted_join_fields[0][1]) == len(grain):
-            # Single join covers entire grain. It should be ~optimal based on sorting.
+        def single_join_sort_key(kv):
+            join, covered = kv
+            has_main_pk = (
+                len(join) > 1
+                and bool(main_pk)
+                and self.get_table(join.table_names[1], check_active=False).zillion.primary_key
+                == main_pk
+            )
+            return (
+                -len(covered),
+                len(join),
+                0 if has_main_pk else 1,
+                sum(self._get_table_priority(t) for t in join.table_names),
+                len(self._get_join_fact_dim_tables(join)),
+            )
+
+        sorted_join_fields = sorted(join_fields.items(), key=single_join_sort_key)
+
+        if (
+            not return_all_candidates
+            and len(sorted_join_fields[0][1]) == len(grain)
+            and len(sorted_join_fields[0][0]) <= 2
+        ):
+            # A 1- or 2-table single join covering the full grain cannot be tied
+            # by any multi-join combination.
             join = sorted_join_fields[0][0]
             join.add_fields(target_fields)
             return {join: target_fields}
@@ -2543,7 +2715,7 @@ class DataSource(FieldManagerMixin, PrintMixin):
                 )
             if not combos:
                 return {}
-            combos.sort(key=lambda c: len(iter_or([y[0].table_names for y in c])))
+            combos.sort(key=self._join_combo_rank_key)
             combined = self._combine_orthogonal_joins(combos)
             result = {}
             for combo in combined:

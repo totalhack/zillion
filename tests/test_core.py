@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import copy
 import os
 import pytest
 import time
@@ -1470,16 +1471,84 @@ def test_join_search_multi_branch_set_cover_pruned_dfs_and_incomplete_dims(tmp_p
     }
 
     # 3. Orthogonal multi-join set cover: {d1, d2, d3} requires dim_a (required)
-    # plus either (dim_hub -> dim_d3) OR (dim_alt_b + dim_alt_c), both 4 tables
-    # total. Adding pk_dim prefers fact_pk_dim (same PK as fact) over fact_alt_dim.
+    # plus either (dim_hub -> dim_d3) OR (dim_alt_b + dim_alt_c), both 5 tables
+    # total with pk_dim. Equal-table-count tie-breaking prefers the parent
+    # dimension chain (dim_hub -> dim_d3, fewer metric->dimension attachments)
+    # over separate fact-grain dimension branches (dim_alt_b + dim_alt_c), and
+    # prefers fact_pk_dim (same PK as fact) over fact_alt_dim.
     combo = ds.get_possible_joins(fact, {"d1", "d2", "d3", "pk_dim"})
     assert combo and len(combo) == 1
     chosen_join = next(iter(combo))
     assert "main.dim_a" in chosen_join.table_names
     assert "main.fact_pk_dim" in chosen_join.table_names
     assert "main.fact_alt_dim" not in chosen_join.table_names
+    assert "main.dim_hub" in chosen_join.table_names
+    assert "main.dim_d3" in chosen_join.table_names
+    assert "main.dim_alt_b" not in chosen_join.table_names
+    assert "main.dim_alt_c" not in chosen_join.table_names
     assert {"d1", "d2", "d3", "pk_dim"}.issubset(chosen_join.field_map.keys())
     assert len(chosen_join.table_names) == 5
+
+    # 4. return_all_candidates=True also orders tied equal-table-count plans
+    # with the consolidated dim_hub -> dim_d3 chain ahead of dim_alt_b + dim_alt_c.
+    all_candidates = list(
+        ds.get_possible_joins(
+            fact, {"d1", "d2", "d3", "pk_dim"}, return_all_candidates=True
+        ).keys()
+    )
+    assert len(all_candidates) >= 2
+    assert {"main.dim_hub", "main.dim_d3"}.issubset(all_candidates[0].table_names)
+
+    # 5. Order-independence: even if dim_alt_b/dim_alt_c are defined before
+    # dim_hub/dim_d3, the consolidated parent chain still wins (both for the
+    # multi-branch grain and the 3-table {"d2", "d3"} tie).
+    ds_cfg_reordered = copy.deepcopy(ds_cfg)
+    reordered_tables = {}
+    for k in (
+        "main.fact",
+        "main.dim_alt_b",
+        "main.dim_alt_c",
+        "main.dim_hub",
+        "main.dim_d3",
+        "main.dim_a",
+        "main.dim_bad",
+        "main.dim_deep",
+        "main.dim_good",
+        "main.fact_pk_dim",
+        "main.fact_alt_dim",
+    ):
+        reordered_tables[k] = ds_cfg_reordered["tables"][k]
+    ds_cfg_reordered["tables"] = reordered_tables
+    ds_reordered = Warehouse(config={"datasources": {"ds": ds_cfg_reordered}}).get_datasource("ds")
+    fact_reordered = ds_reordered.get_table("main.fact")
+    for grain in ({"d1", "d2", "d3", "pk_dim"}, {"d2", "d3"}):
+        chosen_reordered = next(iter(ds_reordered.get_possible_joins(fact_reordered, grain)))
+        assert "main.dim_hub" in chosen_reordered.table_names
+        assert "main.dim_d3" in chosen_reordered.table_names
+        assert "main.dim_alt_b" not in chosen_reordered.table_names
+        assert "main.dim_alt_c" not in chosen_reordered.table_names
+
+    # 6. Explicit joined-table priority (including negative priority) overrides
+    # structural tie-breaking in both multi-dim set cover and 1-dim BFS.
+    ds_cfg_prio = copy.deepcopy(ds_cfg)
+    ds_cfg_prio["tables"]["main.dim_alt_b"]["priority"] = -1
+    ds_cfg_prio["tables"]["main.dim_alt_c"]["priority"] = 0
+    wh_prio = Warehouse(config={"datasources": {"ds": ds_cfg_prio}})
+    ds_prio = wh_prio.get_datasource("ds")
+    fact_prio = ds_prio.get_table("main.fact")
+
+    for grain, expected_len in (({"d1", "d2", "d3", "pk_dim"}, 5), ({"d2", "d3"}, 3)):
+        chosen_prio = next(iter(ds_prio.get_possible_joins(fact_prio, grain)))
+        assert len(chosen_prio.table_names) == expected_len
+        assert "main.dim_alt_b" in chosen_prio.table_names
+        assert "main.dim_alt_c" in chosen_prio.table_names
+        assert "main.dim_hub" not in chosen_prio.table_names
+
+    single_dim_prio = ds_prio.get_possible_joins(fact_prio, {"d2"})
+    assert list(next(iter(single_dim_prio)).table_names) == [
+        "main.fact",
+        "main.dim_alt_b",
+    ]
 
 
 def test_priority_short_circuit_early_criteria_limits_and_cache_invalidation(
